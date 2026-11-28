@@ -103,7 +103,7 @@ end of a stack, crashes the host and hides the bug under investigation. `playgta
 guest function through a reader that cannot fault.
 
 ```
-playgta6_boot ... --probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG+OFF,MIN][:max=N]   (repeatable)
+playgta6_boot ... --probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG+OFF,MIN][:caller=ADDR][:max=N]   (repeatable)
                   --probe-file FILE    one spec per line, `#` comments
                   --probe-out FILE     default <report>.probe.jsonl
 ```
@@ -116,6 +116,9 @@ playgta6_boot ... --probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG
 - `when=REG+OFF,MIN`: log a hit only when the f32 at register plus signed hex offset has |value| >= MIN (decimal)
   or is NaN/inf; up to 4 per probe, any one matching is enough. Filtered hits still count as calls but use no
   lines, so a hot function can be watched for its rare bad value, e.g. `when=rcx+c,0.07` (a frame time over 70 ms).
+- `caller=ADDR`: log a hit only when its return address is ADDR (hex, rebased like `ADDR`); up to 4, any one
+  matching is enough. With `ret` the exit line follows only for those calls, so a shared helper's return value
+  can be read for one call site, e.g. `0x140be2d00:ret:caller=0x14178da8f`.
 - `max=N`: log lines for this probe (default 200); a global budget of 20000 lines also applies. Counters keep
   counting past the limits.
 - `ret`: log the return value. The entry line carries `"ret":"pending"`; when the function returns, a second line
@@ -138,6 +141,18 @@ boot report's `guest_probes` lists per probe `calls`, `entry_calls`, `exit_calls
 Hits are seen at dispatch (indirect calls, vtable calls). Direct calls between lifted functions only show for
 functions listed in the build's `--probe-functions` file (the entry counter), which needs a rebuild of the
 lifted program; a function reached both ways is logged once per execution.
+
+## Who writes a guest address (native, Windows)
+
+`--probe` sees calls, not stores. `playgta6_boot --hw-watch [name=]ADDR[,OFF...][:LEN]` (up to 4, off by
+default) arms a CPU write watchpoint (debug registers, LEN 1/2/4/8, hex address and offsets) on every thread
+and logs each store into the slot to `<report>.hwwatch.jsonl` (`--hw-watch-out FILE`): thread, the storing
+host instruction (`off` in `playgta6_boot.exe`; the trap reports the instruction *after* the store, and
+`minidump_stack.py`'s dbghelp wrapper names the lifted function) and the 16 bytes around the slot afterwards.
+`ADDR,OFF,...` follows a pointer chain (`*(*ADDR + OFF) + ...`), re-resolved every millisecond and re-armed
+when it moves; a fixed heap address works too (heap layout repeats between runs of one build). A thread whose
+arming is slow (inside a long kernel call) is logged `arm_slow` and armed when it gets there (`arm_late`);
+`alive` lines every 10 s count armed threads and traps. Guest memory is identity mapped, so no rebasing.
 
 ## What to send to developers
 
