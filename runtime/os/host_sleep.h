@@ -23,11 +23,12 @@ inline void sleep_for(std::chrono::steady_clock::duration duration) {
 // elsewhere). Without it every timed guest wait (WaitForSingleObject / SleepConditionVariable with a
 // few ms timeout, the title's own frame limiter) wakes on the next 15.6 ms tick, so a 16.7 ms frame
 // limit becomes 16-31 ms frames and the title settles near 40 fps. Idempotent; the OS restores the
-// resolution at process exit.
+// resolution at process exit. In every mode it also opts the process out of Windows 11 execution-speed
+// throttling (efficiency cores only while the window is minimized or occluded).
 void raise_timer_resolution();
 
-// --timer-resolution 1ms|default. `default` keeps the OS tick: raise_timer_resolution() does nothing
-// and sleep_until uses the plain standard sleep (the A/B baseline). Set before the first use.
+// --timer-resolution 1ms|default. `default` keeps the OS tick: raise_timer_resolution() leaves the
+// timer resolution alone and sleep_until uses the plain standard sleep (the A/B baseline). Set before the first use.
 enum class Mode { OneMs, Default };
 void set_mode(Mode mode);
 Mode mode();
@@ -36,8 +37,13 @@ Mode mode();
 // (actual - requested). Recorded by the guest Sleep thunk; thread-safe, lock-free.
 void record_guest_sleep(std::chrono::steady_clock::duration requested, std::chrono::steady_clock::duration actual);
 void reset_guest_sleep_stats();
-// JSON object for the boot report: mode, count, mean/max requested and actual ms, overshoot buckets.
+// JSON object for the boot report: mode, count, mean/max requested and actual ms, overshoot buckets and
+// p50/p90/p99 (bucket bounds), plus "power" (power_state_json()).
 std::string guest_sleep_stats_json();
+// Process power state for the boot report: whether the execution-speed throttling opt-out in
+// raise_timer_resolution() succeeded (or its GetLastError), the throttling masks the OS reports back, and the
+// timer resolution in effect (ms). Windows-only fields are omitted elsewhere.
+std::string power_state_json();
 
 // Guest timed waits (WaitForSingleObject[Ex] / WaitForMultipleObjects[Ex] / SleepConditionVariable*) with a
 // finite non-zero timeout, split by outcome. Timed-out waits get the overshoot histogram (actual - requested);
