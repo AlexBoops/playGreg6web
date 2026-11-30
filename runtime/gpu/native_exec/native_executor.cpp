@@ -5723,10 +5723,13 @@ struct NativeExecutor::Impl {
         // this opcode instead of reaching the uncaptured callback as an unattributed error, which would arm the
         // per-packet diagnostic scopes (error_scope_active) for the next kErrorScopeAutoPresents presents.
         // The error texture is kept, as before (the worker keeps its invalid GPUTexture too).
+        const uint64_t create_t0 = now_ns();
         const bool valid = created_valid([&] {
             e.texture = device.CreateTexture(&td);
             if (e.texture) e.default_view = e.texture.CreateView();
         });
+        const uint64_t create_ns = now_ns() - create_t0;
+        stats.texture_create.note(create_ns);
         if (!e.texture) {
             packet_error(op, "CreateTexture " + std::to_string(id) + ": createTexture failed");
             return;
@@ -13576,6 +13579,9 @@ std::string NativeExecutor::stats_json() const {
     num("slow_packets", st.slow_packets);
     num("slow_packet_max_ms", st.slow_packet_max_ns / 1000000ull);
     num("textures_created", st.textures_created);
+    num("texture_create_ns", st.texture_create.total_ns);
+    num("texture_creates_slow", st.texture_create.slow);
+    num("texture_create_slow_ns", st.texture_create.slow_ns);
     num("texture_uploads", st.texture_uploads);
     num("texture_upload_bytes", st.texture_upload_bytes);
     num("textures_cleared", st.textures_cleared);

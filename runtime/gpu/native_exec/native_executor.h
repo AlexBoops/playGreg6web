@@ -17,6 +17,7 @@
 #include <map>
 #include <string>
 
+#include "gpu/native_exec/create_time_model.h"
 #include "gpu/native_exec/present_model.h"
 #include "gpu/native_exec/shader_quarantine.h"
 #include <vector>
@@ -355,6 +356,8 @@ struct ExecutorStats {
     uint64_t slow_packets = 0;
     uint64_t slow_packet_max_ns = 0;
     uint64_t textures_created = 0;
+    // Time in device.CreateTexture (+ default view) and the slow creates among it (create_time_model.h).
+    CreateTimeStats texture_create;
     uint64_t texture_uploads = 0;
     uint64_t texture_upload_bytes = 0;
     // ClearTexture (clear_model.h): textures zeroed on the GPU, the zero-buffer copies and texel bytes
