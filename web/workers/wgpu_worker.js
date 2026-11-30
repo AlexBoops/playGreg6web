@@ -5033,14 +5033,22 @@ class WgpuCommandProcessor {
     return this._passDispatch.coalesceIntermediatePresent(this);
   }
 
-  _executeCommandView(view, startOffset, endOffset, coalescePresents = false, deferFinalPresent = false) {
+  _executeCommandView(
+    view,
+    startOffset,
+    endOffset,
+    coalescePresents = false,
+    deferFinalPresent = false,
+    preScannedPresents = null
+  ) {
     return this._passDispatch.executeCommandView(
       this,
       view,
       startOffset,
       endOffset,
       coalescePresents,
-      deferFinalPresent
+      deferFinalPresent,
+      preScannedPresents
     );
   }
 
@@ -8281,7 +8289,14 @@ function createWgpuWorkerHandler(options = {}) {
           (!initPayload.binkPresenterOptions ||
             initPayload.binkPresenterOptions.allowUnalignedDirectUpload === undefined)
             ? { allowUnalignedDirectUpload: Boolean(initPayload.allowUnalignedDirectUpload) }
-            : {}),
+            : options.allowUnalignedDirectUpload === undefined &&
+                (!options.binkPresenterOptions ||
+                  options.binkPresenterOptions.allowUnalignedDirectUpload === undefined) &&
+                (!initPayload.binkPresenterOptions ||
+                  initPayload.binkPresenterOptions.allowUnalignedDirectUpload === undefined) &&
+                !(initPayload.enableStagingPool ?? options.enableStagingPool)
+              ? { allowUnalignedDirectUpload: true }
+              : {}),
         }
       ),
       binkChromaOrder:
