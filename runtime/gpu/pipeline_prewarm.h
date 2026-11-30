@@ -34,6 +34,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "gpu/shader_pack_index.h"
@@ -92,6 +93,9 @@ struct PrewarmDiagnostics {
     uint32_t retired_queued = 0;       // queued entries retired because the title reached them first
     uint32_t pack_skipped = 0;         // warm-list entries skipped because the pack could not resolve them
     uint32_t priority_queued = 0;      // entries enqueued or promoted into the priority lane
+    uint32_t unrecorded_no_key = 0;    // title pipelines left out of the warm list: a stage is not a pack module
+    uint32_t unrecorded_layout = 0;    // ... : the layout cannot be replayed (runtime-owned group, missing join)
+    uint32_t kept_unreached = 0;       // warm-list entries of earlier runs this run never reached, kept by save
     uint32_t builds_completed = 0;     // complete() calls (ok or failed)
     uint64_t avg_build_ns = 0;         // total_ns / builds_completed (0 when none)
     uint64_t longest_build_ns = 0;     // longest single build reported
@@ -99,6 +103,22 @@ struct PrewarmDiagnostics {
 };
 
 using PrewarmDetail = std::shared_ptr<const std::vector<uint8_t>>;
+
+// Why a title pipeline could not become a full warm-list entry (it stays module-only, or absent).
+enum class PrewarmUnrecorded : uint8_t { NoPackKey, Layout };
+
+// What the warm list / prewarm did for the pipelines of one shader (boot report, pipeline_pending table).
+enum class PrewarmProvenance : uint8_t {
+    Prewarmed,     // a full pipeline built ahead of the title (the pipeline was compiling before first use)
+    TitleFirst,    // a full entry was in the list, the title created the pipeline before the prewarm got to it
+    QueuedUnbuilt, // a full entry still waiting in the queue
+    ModuleOnly,    // only the shader module is in the list: the pipeline itself compiles at first use
+    LayoutNotReplayable,  // the title's pipeline layout could not be described, so no full entry exists
+    Failed,        // the prewarm build failed
+    RuntimeNew,    // not in the warm list, first created by the title this run
+    Unknown,       // neither in the list nor created through the recorded paths
+};
+const char* prewarm_provenance_name(PrewarmProvenance p) noexcept;
 
 class PipelinePrewarm {
 public:
@@ -112,7 +132,9 @@ public:
     // queue is unchanged). `queued` receives how many were added.
     bool load_warm_list(const uint8_t* data, size_t size, std::string* error, uint32_t* queued = nullptr);
 
-    // Serialises the pipelines the title created this run, in first-use order.
+    // Serialises the pipelines the title created this run, in first-use order, followed by the entries
+    // of the loaded list this run did not reach (a short or early-ending run must not shrink the list;
+    // a module-only entry a full pipeline supersedes is dropped; failed builds are not kept).
     std::vector<uint8_t> save_warm_list() const;
 
     // The title created a pipeline. True when it is new this run. A queued entry for it is retired.
@@ -127,6 +149,13 @@ public:
     // The title reached a pipeline the host built ahead with another layout than its own and creates it
     // again (the build stays unused).
     void note_layout_rebuild();
+
+    // The title created a pipeline that could not be recorded as a full entry (counted for the report).
+    // `key0` / `key1`: the pack keys of its stages (0 = none); kept for the layout case, so the report can
+    // name the shaders whose pipelines the list cannot rebuild.
+    void note_unrecorded(PrewarmUnrecorded why, uint64_t key0 = 0, uint64_t key1 = 0);
+    // How the pipelines using `shader_key` (either stage key of a list entry) were handled this run.
+    PrewarmProvenance provenance_of(uint64_t shader_key) const;
 
     // Detail of a taken task (null for module-only entries or an unknown id).
     PrewarmDetail detail_of(uint32_t task_id) const;
@@ -177,6 +206,8 @@ private:
     };
 
     bool resolvable(const Identity& i) const;
+    // A slot of the loaded list this run did not reach: save_warm_list() keeps it.
+    bool keep_unreached(const Slot& s) const;
     bool note_locked(const Identity& id, PrewarmDetail detail);
     void adjust_state_counters(const Slot& s, State state, int32_t delta) noexcept;
     void set_slot_state(Slot& s, State next) noexcept;
@@ -187,6 +218,7 @@ private:
     std::unordered_map<Identity, uint32_t, IdentityHash> by_identity_;  // -> task id
     std::deque<uint32_t> priority_queue_;                               // high-priority task ids, drained first
     std::deque<uint32_t> queue_;                                        // task ids, queue order
+    std::unordered_set<uint64_t> layout_unreplayable_;                  // stage keys of pipelines with a layout the list cannot describe
     std::vector<Identity> observed_;                                    // title creations in first-use order
     std::vector<PrewarmDetail> observed_detail_;                        // parallel to observed_
     std::unordered_map<Identity, uint32_t, IdentityHash> observed_set_;
@@ -205,6 +237,8 @@ private:
     uint32_t retired_queued_ = 0;
     uint32_t pack_skipped_ = 0;
     uint32_t priority_queued_ = 0;
+    uint32_t unrecorded_no_key_ = 0;
+    uint32_t unrecorded_layout_ = 0;
     uint32_t builds_completed_ = 0;
     uint32_t latency_buckets_[5] = {};
     uint64_t longest_ns_ = 0;
