@@ -72,6 +72,17 @@ Run these on the new `merged.wgsl.pack` and compare with the table (the numbers 
    release build of the `check_wgsl_pack` example (`shaders/examples/`), then ~10-25 minutes on all cores for a 4-9 GB pack
    (one run per pack; do not repeat it needlessly). `check_wgsl_pack <pack> --explain <0xhash>` prints one module's unmasked
    front-end message (an identifier name, no source).
+   `--tint <tint.exe>` (optional; `tint.exe` is in a Dawn build tree, e.g. `<build>\_deps\dawn_prebuilt-src\bin\tint.exe`)
+   also runs every module, with the same RT prelude, through Tint (`tint --format wgsl`), the compiler the native runtime
+   really uses, `--jobs` at a time, each with a timeout (`--tint-timeout SECS`, default 30; a timeout is "no verdict", not a
+   rejection). Tint is then authoritative: the nesting-depth stand-in gate is off, and the report adds `tint: N ok, M
+   rejected`, the Tint classes (message with names and numbers masked), and the modules the two disagree on as their own
+   classes: "tint rejects, naga accepts" (by Tint class) and "naga rejects, tint accepts" (by naga class), plus the count
+   both reject. `--json-out` gets a `tint` object, `--detail-out` becomes `hash, stage, naga message, tint message,
+   agreement` (`tint-only`, `naga-only`, `both-reject`, `tint-unavailable`) for every module naga rejects or Tint does
+   not accept. Exit 1 if naga or Tint rejects anything, or Tint timed out; exit 2 if the `tint.exe` cannot validate a
+   trivial module. `build_shader_pack.ps1 -Verify -Tint <tint.exe>` passes it through (and writes `<OutDir>\wgsl-check.tsv`). Without `--tint` nothing changes (CI has no Tint). Cost: one `tint.exe` process per module on top of
+   the naga pass (about 20 ms each, spread over the cores).
    naga is not Tint: Dawn may reject a few modules naga accepts and the reverse, so read it as a gate and a lead (look a
    sample hash up with `inspect_wgsl_pack.py`), and confirm against `boot-report.json` (`async_failure_kinds.invalid_module`
    (stdpack4: 0, pack7: 238 more), `async_pipeline_failures` (stdpack4: 41), `failed_pipeline_hashes`).
@@ -80,7 +91,7 @@ Run these on the new `merged.wgsl.pack` and compare with the table (the numbers 
    stdpack4 0 of 41,650 fail (an earlier run without the RT prelude reported 218: 178 `pg6_load32`, 40 `pg6_bvh_intersect`, all
    false positives, the runtime defines them at load time); pack7 before the prelude fix: 7,469 of 49,148 fail (7,196 use an
    identifier that is never declared, 219 `pg6_load32`, 52 `pg6_bvh_intersect`, 2 internal front-end errors; the 271 helper
-   ones are the same false positive, not re-measured). The 7,196 undeclared identifiers are all mesh-as-compute modules whose `let` fell out of scope when a barrier was split; #2578 fixed it, and pack9 (`270309d4`) has 0 of them (49,146 of 49,148 ok before the nesting gate below). The 2 internal front-end errors are naga's parser recursion limit (200): a long single-use `v_min3`/`v_max3` chain folds into one nested `min(min(a, b), min(min(...)))` expression (`alu_vector.rs`, `0x151 | 0x154`), 216 and 429 levels deep; Dawn's Tint rejects them too (`maximum parser recursive depth reached`, its limit is 128 open `(`/`[`/`{`), so they are real `invalid_module` pipelines. The checker now reports that cause, and gates the Tint limit as well: pack9 has 2 more modules (fragment, depth 179 and 180) that naga accepts and Tint rejects.
+   ones are the same false positive, not re-measured). The 7,196 undeclared identifiers are all mesh-as-compute modules whose `let` fell out of scope when a barrier was split; #2578 fixed it, and pack9 (`270309d4`) has 0 of them (49,146 of 49,148 ok before the nesting gate below). The 2 internal front-end errors are naga's parser recursion limit (200): a long single-use `v_min3`/`v_max3` chain folds into one nested `min(min(a, b), min(min(...)))` expression (`alu_vector.rs`, `0x151 | 0x154`), 216 and 429 levels deep; Dawn's Tint rejects them too (`maximum parser recursive depth reached`, its limit is 128 open `(`/`[`/`{`), so they are real `invalid_module` pipelines. The checker now reports that cause, and gates the Tint limit as well: pack9 has 2 more modules (fragment, depth 179 and 180) that naga accepts and Tint rejects. Measured against Dawn's real `tint.exe` (`--tint`, same day, ~20 min per pack): stdpack4 41,650 of 41,650 pass in both naga and Tint; pack9 49,144 of 49,148 pass Tint, and the 4 it rejects are all `maximum parser recursive depth reached` (the 2 naga internal errors plus the 2 fragments above), so the depth gate was complete for these packs: no other naga-vs-Tint disagreement.
 5. **A boot** (`python tools/boot_summary.py --compare A B`): async pipeline failures, device errors, skipped
    draws/dispatches, hang point, screenshots.
 
