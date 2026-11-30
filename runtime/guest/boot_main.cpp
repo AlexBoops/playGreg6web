@@ -1451,6 +1451,7 @@ bool start_live_window() {
     options.fixed_stream_size = true;
     g_live.set_tick_hook(&live_title_tick, 250);
     g_live.set_finish_hook([](ne::NativeExecutor& exec) {
+        exec.skip_host_teardown();  // the harness exits after the pump: no object-by-object free
         std::lock_guard<std::mutex> lock(g_live_final_mutex);
         g_live_final_stats = exec.stats_json();
         if (exec.faulted()) {
@@ -1747,8 +1748,18 @@ void arm_exit_backstop(int code) { g_backstop_code.store(code); }
     std::_Exit(code);
 }
 
+// A guest thread outliving the finished boot faults (its report is already built; the boot thread
+// is tearing the executor down and writes it): park it instead of turning the run into a fault.
+void park_late_guest_fault(const char* kind) {
+    if (!guest::late_guest_fault(kind)) return;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::hours(1));
+    }
+}
+
 // Reports a host fault once and terminates; later/concurrent faults just terminate.
 [[noreturn]] void host_fault(const char* kind, uint64_t address, uint64_t pc, int code) {
+    park_late_guest_fault(kind);
     arm_exit_backstop(code);
     if (claim_report()) {
         if (guest::report_host_fault(kind, address, pc)) {
@@ -1891,6 +1902,7 @@ LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* info) {
         address = static_cast<uint64_t>(info->ExceptionRecord->ExceptionInformation[1]);
     }
     const uint64_t pc = reinterpret_cast<uint64_t>(info->ExceptionRecord->ExceptionAddress);
+    park_late_guest_fault(kind);  // before the stack hint and minidump of a real fault
     print_host_stack_hint(info->ContextRecord->Rsp);
     if (code != EXCEPTION_BREAKPOINT && !g_finishing.load()) {
         const std::string path = guest::minidump::select_path(g_options.report, "host", kind,
