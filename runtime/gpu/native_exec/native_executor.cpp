@@ -2173,6 +2173,7 @@ struct NativeExecutor::Impl {
         if (overlay_on || !ov_banner.empty()) encode_overlay(enc, t.canvas_view);
         wgpu::CommandBuffer cb = enc.Finish();
         queue.Submit(1, &cb);
+        pending_queue_write_bytes = 0;
         surface.Present();
     }
 
@@ -3223,6 +3224,7 @@ struct NativeExecutor::Impl {
         cp.End();
         wgpu::CommandBuffer cb = enc.Finish();
         queue.Submit(1, &cb);
+        pending_queue_write_bytes = 0;
         ++stats.debug_gpu_hangs;
         std::fprintf(stderr, "[native_exec] debug: submitted a GPU hang (frame %llu)\n",
                      static_cast<unsigned long long>(stats.frames_submitted));
@@ -3770,6 +3772,8 @@ struct NativeExecutor::Impl {
         retired_bg.clear();
         trim_allocated_before = 0;
         last_slack_check_ms = 0;
+        pending_queue_write_bytes = 0;
+        created_tex_bytes_since_trim_check = 0;
         slack_trimmer = SlackTrimmer{};
         {
             std::lock_guard<std::mutex> lock(inflight_mu);
@@ -4872,16 +4876,36 @@ struct NativeExecutor::Impl {
     uint64_t trim_allocated_before = 0;
     uint64_t last_slack_check_ms = 0;
     void trim_dawn_slack_values(uint64_t now_ms, uint64_t allocated, uint64_t used) {
+        created_tex_bytes_since_trim_check = 0;
         if (!device || lost || !options.dawn_trim) return;
         if (trim_allocated_before != 0) {
             if (allocated < trim_allocated_before) stats.dawn_trim_freed_mb += (trim_allocated_before - allocated) >> 20;
             trim_allocated_before = 0;
         }
         if (!slack_trimmer.due(now_ms, allocated, used)) return;
-        const bool more = dawn::native::ReduceMemoryUsage(device.Get());
+        bool more = dawn::native::ReduceMemoryUsage(device.Get());
+        uint64_t allocated_after = allocated;
+        if (more && allocated >= kPressureDrainAllocatedBytes && queue) {
+            if (pending_queue_write_bytes > 0) {
+                queue.Submit(0, nullptr);
+                pending_queue_write_bytes = 0;
+            }
+            constexpr uint64_t kPressureDrainTimeoutNs = 50ull * 1000000ull;
+            instance.WaitAny(queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly,
+                                                       [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {}),
+                             kPressureDrainTimeoutNs);
+            instance.ProcessEvents();
+            if (!device || lost) return;
+            more = dawn::native::ReduceMemoryUsage(device.Get());
+            const dawn::native::AllocatorMemoryInfo am_after = dawn::native::GetAllocatorMemoryInfo(device.Get());
+            if (am_after.totalAllocatedMemory < allocated) {
+                stats.dawn_trim_freed_mb += (allocated - am_after.totalAllocatedMemory) >> 20;
+            }
+            allocated_after = am_after.totalAllocatedMemory;
+        }
         slack_trimmer.note_run(now_ms, more);
         ++stats.dawn_trims;
-        trim_allocated_before = allocated;
+        trim_allocated_before = allocated_after;
     }
     void trim_dawn_slack(const MemorySample& s) {
         const uint64_t now_ms = (now_ns() - mem_t0_ns) / 1000000ull;
@@ -4895,6 +4919,20 @@ struct NativeExecutor::Impl {
         last_slack_check_ms = now_ms;
         const dawn::native::AllocatorMemoryInfo am = dawn::native::GetAllocatorMemoryInfo(device.Get());
         trim_dawn_slack_values(now_ms, am.totalAllocatedMemory, am.totalUsedMemory);
+    }
+    static constexpr uint64_t kPendingUploadFlushBytes = 64ull << 20;
+    static constexpr uint64_t kPressureDrainAllocatedBytes = 2200ull << 20;
+    uint64_t pending_queue_write_bytes = 0;
+    uint64_t created_tex_bytes_since_trim_check = 0;
+    void flush_pending_queue_uploads(bool trim_after = false) {
+        if (!device || !queue || lost) return;
+        if (pending_queue_write_bytes == 0 && !trim_after) return;
+        if (pending_queue_write_bytes > 0) {
+            queue.Submit(0, nullptr);
+            pending_queue_write_bytes = 0;
+        }
+        instance.ProcessEvents();
+        if (trim_after) maybe_trim_dawn_slack(true);
     }
     static void memory_sample_json(std::string& j, const MemorySample& s) {
         constexpr uint64_t MB = 1ull << 20;
@@ -5420,6 +5458,10 @@ struct NativeExecutor::Impl {
                     std::memcpy(padded.data(), plan.data, plan.data_len);
                     queue.WriteBuffer(it->second.buffer, plan.dst_offset, padded.data(), padded.size());
                 }
+                pending_queue_write_bytes += plan.copy_size;
+                if (pending_queue_write_bytes >= kPendingUploadFlushBytes) {
+                    flush_pending_queue_uploads(/*trim_after=*/true);
+                }
                 return;
             }
             case WriteBufferPath::Direct: {
@@ -5427,9 +5469,17 @@ struct NativeExecutor::Impl {
                     for (uint64_t off = 0; off < plan.data_len; off += kMaxDirectWriteChunkBytes) {
                         const uint64_t n = std::min<uint64_t>(kMaxDirectWriteChunkBytes, plan.data_len - off);
                         queue.WriteBuffer(it->second.buffer, plan.dst_offset + off, plan.data + off, n);
+                        pending_queue_write_bytes += n;
+                        if (pending_queue_write_bytes >= kPendingUploadFlushBytes) {
+                            flush_pending_queue_uploads(/*trim_after=*/true);
+                        }
                     }
                 } else {
                     queue.WriteBuffer(it->second.buffer, plan.dst_offset, plan.data, plan.data_len);
+                    pending_queue_write_bytes += plan.data_len;
+                    if (pending_queue_write_bytes >= kPendingUploadFlushBytes) {
+                        flush_pending_queue_uploads(/*trim_after=*/true);
+                    }
                 }
                 return;
             }
@@ -5516,7 +5566,7 @@ struct NativeExecutor::Impl {
         retired_tex.clear();
         retired_buf.clear();
         retired_bg.clear();
-        if (purged_bytes >= (32ull << 20)) maybe_trim_dawn_slack(true);
+        if (purged_bytes >= (32ull << 20)) flush_pending_queue_uploads(/*trim_after=*/true);
     }
 
     void maybe_purge_retired(bool after_present) {
@@ -6636,8 +6686,16 @@ struct NativeExecutor::Impl {
         e.sample_count = eff_samples;
         e.promoted_1d = promoted;
         e.bc3d_fallback = bc3d;
+        const uint64_t created_bytes = tex_bytes(e.texture);
         textures[id] = std::move(e);
         ++stats.textures_created;
+        if (device && !lost && options.dawn_trim && pass_cmds.empty()) {
+            created_tex_bytes_since_trim_check += created_bytes;
+            if (created_tex_bytes_since_trim_check >= kPendingUploadFlushBytes) {
+                created_tex_bytes_since_trim_check = 0;
+                maybe_trim_dawn_slack(true);
+            }
+        }
     }
 
     // WriteTexture (opcode 13): the effective upload of TexturePackets.handleWriteTexture.
@@ -6697,6 +6755,10 @@ struct NativeExecutor::Impl {
         ++t.depth_gen;
         ++stats.texture_uploads;
         stats.texture_upload_bytes += w.data_len;
+        pending_queue_write_bytes += w.data_len;
+        if (pending_queue_write_bytes >= kPendingUploadFlushBytes) {
+            flush_pending_queue_uploads(/*trim_after=*/true);
+        }
     }
 
     // ---- ClearTexture (opcode 63, clear_model.h) ----
@@ -6796,6 +6858,7 @@ struct NativeExecutor::Impl {
         encode_pending_clears(enc);
         wgpu::CommandBuffer cb = enc.Finish();
         queue.Submit(1, &cb);
+        pending_queue_write_bytes = 0;
         ++stats.clear_flushes;
     }
 
@@ -9317,6 +9380,7 @@ struct NativeExecutor::Impl {
         enc.CopyBufferToBuffer(src, offset, twin, 0, data);
         wgpu::CommandBuffer cb = enc.Finish();
         queue.Submit(1, &cb);
+        pending_queue_write_bytes = 0;
         return twin;
     }
 
@@ -10758,6 +10822,7 @@ struct NativeExecutor::Impl {
             enc = s.device.CreateCommandEncoder();
             if (!over) return;
             for (wgpu::CommandBuffer& cb : done) s.queue.Submit(1, &cb);
+            s.pending_queue_write_bytes = 0;
             s.stats.command_buffers += done.size();
             switch (trigger) {
                 case SubmitSplit::WorstCase: ++s.stats.submit_worst_splits; break;
@@ -10774,6 +10839,7 @@ struct NativeExecutor::Impl {
             done.push_back(enc.Finish());
             enc = s.device.CreateCommandEncoder();
             for (wgpu::CommandBuffer& cb : done) s.queue.Submit(1, &cb);
+            s.pending_queue_write_bytes = 0;
             s.stats.command_buffers += done.size();
             s.track_submit(done.size());
             done.clear();
@@ -10783,6 +10849,7 @@ struct NativeExecutor::Impl {
         void submit() {
             done.push_back(enc.Finish());
             for (wgpu::CommandBuffer& cb : done) s.queue.Submit(1, &cb);
+            s.pending_queue_write_bytes = 0;
             s.stats.command_buffers += done.size();
             s.track_submit(done.size());
             done.clear();
@@ -15881,6 +15948,7 @@ bool NativeExecutor::read_last_frame(FrameImage* out, std::string* error) {
             enc.CopyTextureToBuffer(&src, &dst, &extent);
             wgpu::CommandBuffer cb = enc.Finish();
             s.queue.Submit(1, &cb);
+            s.pending_queue_write_bytes = 0;
         },
         error);
     if (!ok || !s.map_read(staging, size, error)) return false;
@@ -15932,6 +16000,7 @@ bool NativeExecutor::read_texture(uint32_t id, uint32_t mip, std::vector<uint8_t
             enc.CopyTextureToBuffer(&src, &dst, &extent);
             wgpu::CommandBuffer cb = enc.Finish();
             s.queue.Submit(1, &cb);
+            s.pending_queue_write_bytes = 0;
         },
         error);
     if (!ok || !s.map_read(staging, size, error)) return false;
@@ -15963,6 +16032,7 @@ bool NativeExecutor::read_buffer(uint32_t id, uint64_t offset, uint64_t size, st
             enc.CopyBufferToBuffer(it->second.buffer, offset, staging, 0, copy);
             wgpu::CommandBuffer cb = enc.Finish();
             s.queue.Submit(1, &cb);
+            s.pending_queue_write_bytes = 0;
         },
         error);
     if (!ok || !s.map_read(staging, copy, error)) return false;
