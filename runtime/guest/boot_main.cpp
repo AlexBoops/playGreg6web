@@ -149,6 +149,7 @@
 #include <vector>
 
 #include "gpu/d3d12_guest_resources.h"
+#include "os/host_alloc_tags.h"
 #include "gpu/rt_arena.h"
 #include "gpu/binding_fallbacks.h"
 #include "gpu/descriptor_heap.h"
@@ -2653,11 +2654,13 @@ void run_boot_thread() {
 
 #ifdef _WIN32
 DWORD WINAPI boot_thread_entry(void*) {
+    playgta6::os::host_alloc_set_thread_tag(playgta6::os::HostAllocTag::GuestShim);
     run_boot_thread();
     return 0;
 }
 #else
 void* boot_thread_entry(void*) {
+    playgta6::os::host_alloc_set_thread_tag(playgta6::os::HostAllocTag::GuestShim);
     run_boot_thread();
     return nullptr;
 }
