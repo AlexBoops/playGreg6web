@@ -4659,7 +4659,10 @@ struct NativeExecutor::Impl {
         std::unordered_set<const void*> live;
         live.reserve(textures.size() * 2);
         s.buffers = buffers.size();
-        for (const auto& kv : buffers) s.buffer_bytes += kv.second.size;
+        for (const auto& kv : buffers) {
+            s.buffer_bytes += kv.second.size;
+            note_top_buffer(s.top_buffers, kv.first, kv.second.usage, kv.second.size);
+        }
         for (const auto& kv : textures) {
             const TextureEntry& t = kv.second;
             live.insert(t.texture.Get());
@@ -4728,6 +4731,34 @@ struct NativeExecutor::Impl {
         s.retired_pending = retired_tex.size() + retired_buf.size() + retired_bg.size();
         s.journal_bytes = stats.journal_bytes;
         s.pending_maps = pending_maps;
+        // Dawn's own view of what the device holds (#663: the part of the process commit that lives and dies
+        // with the device and no table of ours names).
+        if (device && !lost) {
+            const dawn::native::MemoryUsageInfo mu = dawn::native::ComputeEstimatedMemoryUsageInfo(device.Get());
+            s.dawn_est_total = mu.totalUsage;
+            s.dawn_est_buffers = mu.buffersUsage;
+            s.dawn_est_textures = mu.texturesUsage;
+            s.dawn_est_depth = mu.depthStencilTexturesUsage;
+            s.dawn_est_msaa = mu.msaaTexturesUsage;
+            const dawn::native::AllocatorMemoryInfo am = dawn::native::GetAllocatorMemoryInfo(device.Get());
+            s.dawn_alloc_used = am.totalUsedMemory;
+            s.dawn_alloc_allocated = am.totalAllocatedMemory;
+            s.dawn_alloc_lazy_used = am.totalLazyUsedMemory;
+            s.dawn_alloc_lazy_allocated = am.totalLazyAllocatedMemory;
+            // The dump walks every Dawn object: only when this sample can become the peak (or is tagged).
+            if (*tag || s.gpu_local_usage > mem_timeline.peak().gpu_local_usage) {
+                struct Collector final : dawn::native::MemoryDump {
+                    DawnDumpFold fold;
+                    void AddScalar(const char* name, const char* key, const char* units, uint64_t value) override {
+                        fold.add(name, key, units, value);
+                    }
+                    void AddString(const char*, const char*, const std::string&) override {}
+                };
+                Collector c;
+                dawn::native::DumpMemoryStatistics(device.Get(), &c);
+                s.dawn_dump = c.fold.json();
+            }
+        }
         return s;
     }
     void sample_memory(const char* tag = "") {
@@ -4735,7 +4766,27 @@ struct NativeExecutor::Impl {
         if (!*tag && !mem_timeline.due((now_ns() - mem_t0_ns) / 1000000ull)) return;
         playgta6::os::host_memory_set_journal_bytes(stats.journal_bytes);
         playgta6::os::host_memory_sample_periodic();  // peak private commit for the boot report's host_memory
-        mem_timeline.push(memory_sample(tag));
+        const MemorySample sample = memory_sample(tag);
+        mem_timeline.push(sample);
+        trim_dawn_slack(sample);
+    }
+    // Hands back Dawn's pooled-but-unused allocator heaps when they are a large part of the video memory the
+    // device holds (SlackTrimmer, memory_model.h). Runs after a periodic sample, on the executor thread.
+    SlackTrimmer slack_trimmer;
+    uint64_t trim_allocated_before = 0;
+    void trim_dawn_slack(const MemorySample& s) {
+        if (!device || lost) return;
+        const uint64_t now_ms = (now_ns() - mem_t0_ns) / 1000000ull;
+        if (trim_allocated_before != 0) {  // the previous trim asked for a second pass: what it freed so far
+            const uint64_t now_alloc = s.dawn_alloc_allocated;
+            if (now_alloc < trim_allocated_before) stats.dawn_trim_freed_mb += (trim_allocated_before - now_alloc) >> 20;
+            trim_allocated_before = 0;
+        }
+        if (!slack_trimmer.due(now_ms, s.dawn_alloc_allocated, s.dawn_alloc_used)) return;
+        const bool more = dawn::native::ReduceMemoryUsage(device.Get());
+        slack_trimmer.note_run(now_ms, more);
+        ++stats.dawn_trims;
+        trim_allocated_before = s.dawn_alloc_allocated;
     }
     static void memory_sample_json(std::string& j, const MemorySample& s) {
         constexpr uint64_t MB = 1ull << 20;
@@ -4789,7 +4840,22 @@ struct NativeExecutor::Impl {
         f("dead_texture_mb_pinned", s.dead_texture_bytes_pinned / MB);
         f("retired_pending", s.retired_pending);
         f("journal_mb", s.journal_bytes / MB);
-        f("pending_maps", s.pending_maps, true);
+        f("pending_maps", s.pending_maps);
+        f("dawn_est_total_mb", s.dawn_est_total / MB);
+        f("dawn_est_buffers_mb", s.dawn_est_buffers / MB);
+        f("dawn_est_textures_mb", s.dawn_est_textures / MB);
+        f("dawn_est_depth_mb", s.dawn_est_depth / MB);
+        f("dawn_est_msaa_mb", s.dawn_est_msaa / MB);
+        f("dawn_alloc_used_mb", s.dawn_alloc_used / MB);
+        f("dawn_alloc_allocated_mb", s.dawn_alloc_allocated / MB);
+        f("dawn_alloc_lazy_used_mb", s.dawn_alloc_lazy_used / MB);
+        f("dawn_alloc_lazy_allocated_mb", s.dawn_alloc_lazy_allocated / MB);
+        j += "\"top_buffers\": [";
+        for (size_t i = 0; i < kTopBuffers && s.top_buffers[i].bytes != 0; ++i) {
+            j += (i ? ", " : "") + std::string("{\"id\": ") + std::to_string(s.top_buffers[i].id) + ", \"usage\": " +
+                 std::to_string(s.top_buffers[i].usage) + ", \"bytes\": " + std::to_string(s.top_buffers[i].bytes) + "}";
+        }
+        j += "], \"dawn_dump\": " + (s.dawn_dump.empty() ? std::string("null") : s.dawn_dump);
         j += "}";
     }
     std::string memory_timeline_json() const {
@@ -14908,6 +14974,8 @@ std::string NativeExecutor::stats_json() const {
     num("recovery_frames_dropped", st.recovery_frames_dropped);
     num("recovery_gpu_resources_reset", st.recovery_gpu_resources_reset);
     num("journal_bytes", st.journal_bytes);
+    num("dawn_trims", st.dawn_trims);
+    num("dawn_trim_freed_mb", st.dawn_trim_freed_mb);
     num("journal_overflows", st.journal_overflows);
     num("journal_create_bytes", st.journal_create_bytes);
     num("journal_budget", st.journal_budget);
