@@ -33,6 +33,8 @@
 #include "gpu/native_exec/m1_model.h"
 #include "gpu/native_exec/memory_model.h"
 #include "gpu/native_exec/pipe_budget_model.h"
+#include "gpu/native_exec/pipeline_join_model.h"
+#include "gpu/native_exec/pipeline_replay_model.h"
 #include "gpu/native_exec/recovery_replay_model.h"
 #include "gpu/native_exec/shader_text_model.h"
 #include "gpu/native_exec/view_alias_model.h"
@@ -3327,6 +3329,318 @@ void test_reorder_window_model() {
     }
 }
 
+// Pipeline descriptor replay (pipeline_replay_model.h): a descriptor survives encode / decode bit for bit,
+// the file rejects another version / pack / damage, and the recorder keeps first-use order, dedupes,
+// carries unreached loaded records and counts hits.
+ReplayPipeline replay_render_sample() {
+    ReplayPipeline p;
+    p.kind = kReplayRender;
+    p.has_layout = 1;
+    p.layout.immediate_size = 16;
+    ReplayBglEntry e;
+    e.binding = 3;
+    e.visibility = 6;
+    e.buffer_type = 2;
+    e.buffer_dynamic = 1;
+    e.buffer_min_size = 256;
+    e.texture_view_dimension = 2;
+    e.storage_format = 18;
+    p.layout.groups.emplace_back(std::vector<ReplayBglEntry>{e, e});
+    p.layout.groups.emplace_back();  // null slot
+    p.layout.groups.emplace_back(std::vector<ReplayBglEntry>{});
+    p.stage = {replay_pack_module_key(0x1234, 0), 0, "vs_main"};
+    p.buffers.push_back({1, 32, {{0x1c, 0, 0}, {0x19, 12, 1}}});
+    p.buffers.push_back({2, 0, {}});
+    p.topology = 4;
+    p.strip_index_format = 0;
+    p.front_face = 1;
+    p.cull_mode = 3;
+    p.unclipped_depth = 1;
+    p.has_depth_stencil = 1;
+    p.depth_stencil.format = 0x2a;
+    p.depth_stencil.depth_write = 1;
+    p.depth_stencil.depth_compare = 4;
+    p.depth_stencil.front = {8, 1, 2, 3};
+    p.depth_stencil.back = {1, 4, 5, 6};
+    p.depth_stencil.read_mask = 0xf0;
+    p.depth_stencil.bias = -7;
+    const float slope = -1.5f;
+    std::memcpy(&p.depth_stencil.slope_bits, &slope, 4);
+    p.sample_count = 4;
+    p.sample_mask = 0x0f;
+    p.alpha_to_coverage = 1;
+    p.has_fragment = 1;
+    p.fragment = {replay_text_module_key("@fragment fn f() {}"), 1, ""};
+    ReplayTarget t;
+    t.format = 0x17;
+    t.write_mask = 0xf;
+    t.has_blend = 1;
+    t.color = {1, 4, 5};
+    t.alpha = {2, 1, 0};
+    p.targets = {t, ReplayTarget{}};
+    return p;
+}
+
+// In-flight join of the title's pipeline creations with the replay's (pipeline_join_model.h).
+void test_pipeline_join_model() {
+    using Payload = std::shared_ptr<int>;
+    using Table = JoinTable<Payload>;
+    auto ok_outcome = [](const Payload& p) {
+        JoinOutcome<Payload> o;
+        o.ok = true;
+        o.value = p;
+        return o;
+    };
+
+    // Replay first: the title joins the compile in flight and gets its pipeline; nothing is built twice.
+    {
+        std::weak_ptr<int> weak;
+        {
+            Table t;
+            std::shared_ptr<Table::Ticket> a, b;
+            CHECK(t.claim_replay("k") == Table::ReplayClaim::Build);
+            CHECK(t.claim_title("k", &a) == Table::TitleClaim::Joined && a);
+            CHECK(t.claim_title("k", &b) == Table::TitleClaim::Joined && b && a != b);  // every joiner has a ticket
+            CHECK(t.joiners("k") == 2 && t.counts().inflight == 1 && t.counts().joined == 2);
+            JoinOutcome<Payload> out;
+            CHECK(!a->take(&out) && !a->done() && !a->wait(0));
+            const Payload built = std::make_shared<int>(7);
+            weak = built;
+            t.finish("k", ok_outcome(built));
+            CHECK(t.joiners("k") == 0 && t.counts().inflight == 0);
+            CHECK(a->done() && a->wait(0) && a->take(&out) && out.ok && out.value && *out.value == 7);
+            CHECK(b->take(&out) && out.ok && out.value.get() == built.get());  // the same pipeline for both
+            out = JoinOutcome<Payload>();
+            // The table keeps no payload once the tickets are drained.
+            CHECK(weak.use_count() == 1);
+            // A later title creation (the replay build is done): its own compile, Dawn's cache serves it.
+            std::shared_ptr<Table::Ticket> c;
+            CHECK(t.claim_title("k", &c) == Table::TitleClaim::Own && !c && t.counts().title_after_replay == 1);
+            // And the replay never builds it twice.
+            CHECK(t.claim_replay("k") == Table::ReplayClaim::Skip);
+        }
+        CHECK(weak.expired());
+    }
+
+    // Title first: the replay skips what the title asked for; the title's own compile is never joined.
+    {
+        Table t;
+        std::shared_ptr<Table::Ticket> a, b;
+        CHECK(t.claim_title("k", &a) == Table::TitleClaim::Own && !a);
+        CHECK(t.claim_replay("k") == Table::ReplayClaim::Skip && t.counts().replay_skipped == 1);
+        CHECK(t.claim_title("k", &b) == Table::TitleClaim::Own && !b);  // a second title creation compiles on its own
+        CHECK(t.counts().inflight == 0 && t.counts().replay_claimed == 0 && t.counts().title_own == 2);
+        t.finish("k", ok_outcome(std::make_shared<int>(1)));  // nothing in flight: ignored
+        CHECK(t.counts().inflight == 0);
+        // Distinct descriptors do not interact.
+        CHECK(t.claim_replay("other") == Table::ReplayClaim::Build);
+        CHECK(t.claim_replay("other") == Table::ReplayClaim::Skip);
+    }
+
+    // The replay compile fails: every joiner gets the failure text, the replay's own counts stay apart.
+    {
+        Table t;
+        std::shared_ptr<Table::Ticket> a, b;
+        CHECK(t.claim_replay("k") == Table::ReplayClaim::Build);
+        CHECK(t.claim_title("k", &a) == Table::TitleClaim::Joined);
+        CHECK(t.claim_title("k", &b) == Table::TitleClaim::Joined);
+        JoinOutcome<Payload> failed;
+        failed.message = "Error while parsing WGSL";
+        t.finish("k", failed);
+        JoinOutcome<Payload> out;
+        CHECK(a->take(&out) && !out.ok && out.message == "Error while parsing WGSL" && !out.value);
+        CHECK(b->take(&out) && !out.ok && out.message == failed.message);
+        CHECK(t.counts().joined == 2 && t.counts().joined_failed == 2 && t.counts().inflight == 0);
+        t.finish("k", ok_outcome(std::make_shared<int>(1)));  // finishing twice does not answer again
+        JoinOutcome<Payload> again;
+        CHECK(!a->take(&again) || !again.ok);
+    }
+
+    // Abandon: free when nobody joined (a later title creation owns it), refused once a title is waiting.
+    {
+        Table t;
+        std::shared_ptr<Table::Ticket> a, b;
+        CHECK(t.claim_replay("k") == Table::ReplayClaim::Build);
+        CHECK(t.abandon("k") && t.counts().inflight == 0 && t.size() == 0);
+        CHECK(t.claim_title("k", &a) == Table::TitleClaim::Own && !a);
+        CHECK(t.abandon("k"));  // not a replay build: nothing to give up
+        CHECK(t.claim_replay("j") == Table::ReplayClaim::Build);
+        CHECK(t.claim_title("j", &b) == Table::TitleClaim::Joined);
+        CHECK(!t.abandon("j") && t.counts().inflight == 1);  // the replay has to finish it
+        t.finish("j", ok_outcome(std::make_shared<int>(3)));
+        JoinOutcome<Payload> out;
+        CHECK(b->take(&out) && out.ok && *out.value == 3);
+    }
+
+    // clear (device lost / teardown): every joined ticket fails, the table is empty, nothing is retained.
+    {
+        std::weak_ptr<int> weak;
+        {
+            Table t;
+            std::shared_ptr<Table::Ticket> a, b;
+            CHECK(t.claim_replay("k") == Table::ReplayClaim::Build);
+            CHECK(t.claim_replay("m") == Table::ReplayClaim::Build);
+            CHECK(t.claim_title("k", &a) == Table::TitleClaim::Joined);
+            CHECK(t.claim_title("m", &b) == Table::TitleClaim::Joined);
+            t.finish("m", ok_outcome(std::make_shared<int>(9)));
+            t.clear("device lost");
+            JoinOutcome<Payload> out;
+            CHECK(a->take(&out) && !out.ok && out.message == "device lost");
+            CHECK(b->take(&out) && out.ok && *out.value == 9);  // finished before the clear: its answer stands
+            CHECK(t.size() == 0 && t.counts().inflight == 0 && t.counts().joined_failed == 1);
+            weak = out.value;
+            out = JoinOutcome<Payload>();
+            CHECK(weak.expired());
+            std::shared_ptr<Table::Ticket> c;
+            CHECK(t.claim_title("k", &c) == Table::TitleClaim::Own);  // a fresh start
+        }
+    }
+
+    // A waiter blocks until a builder on another thread finishes; a timeout leaves the ticket open.
+    {
+        Table t;
+        std::shared_ptr<Table::Ticket> a;
+        CHECK(t.claim_replay("k") == Table::ReplayClaim::Build);
+        CHECK(t.claim_title("k", &a) == Table::TitleClaim::Joined);
+        CHECK(!a->wait(2ull * 1000000ull));
+        std::thread builder([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            t.finish("k", ok_outcome(std::make_shared<int>(5)));
+        });
+        CHECK(a->wait(UINT64_MAX));
+        builder.join();
+        JoinOutcome<Payload> out;
+        CHECK(a->take(&out) && out.ok && *out.value == 5);
+    }
+
+    // Both orders at once from two threads: every key ends with exactly one compile, and every title that joined
+    // gets the answer (no lost wakeup, no double build).
+    {
+        Table t;
+        constexpr int kKeys = 400;
+        std::atomic<int> built{0}, own{0}, joined{0}, skipped{0}, answered{0};
+        std::vector<std::string> keys;
+        for (int i = 0; i < kKeys; ++i) keys.push_back("key" + std::to_string(i));
+        std::thread replay([&] {
+            for (const std::string& k : keys) {
+                if (t.claim_replay(k) != Table::ReplayClaim::Build) {
+                    ++skipped;
+                    continue;
+                }
+                ++built;
+                std::this_thread::yield();
+                t.finish(k, ok_outcome(std::make_shared<int>(1)));
+            }
+        });
+        std::thread title([&] {
+            std::vector<std::shared_ptr<Table::Ticket>> tickets;
+            for (auto it = keys.rbegin(); it != keys.rend(); ++it) {  // the opposite order: they meet in the middle
+                std::shared_ptr<Table::Ticket> ticket;
+                if (t.claim_title(*it, &ticket) == Table::TitleClaim::Joined) {
+                    ++joined;
+                    tickets.push_back(ticket);
+                } else {
+                    ++own;
+                }
+            }
+            for (auto& ticket : tickets) {
+                JoinOutcome<Payload> out;
+                if (ticket->wait(UINT64_MAX) && ticket->take(&out) && out.ok) ++answered;
+            }
+        });
+        replay.join();
+        title.join();
+        CHECK(built + skipped == kKeys && built == t.counts().replay_claimed && skipped == t.counts().replay_skipped);
+        CHECK(joined + own == kKeys && joined == answered && t.counts().inflight == 0);
+        // A key the title claimed first was skipped by the replay, so nothing was compiled twice.
+        CHECK(skipped <= own);
+    }
+}
+
+void test_pipeline_replay_model() {
+    const ReplayPipeline r = replay_render_sample();
+    const std::vector<uint8_t> enc = encode_replay_pipeline(r);
+    ReplayPipeline back;
+    CHECK(decode_replay_pipeline(enc.data(), enc.size(), &back));
+    CHECK(encode_replay_pipeline(back) == enc);
+    CHECK(back.layout.groups.size() == 3 && !back.layout.groups[1] && back.layout.groups[2]->empty());
+    CHECK(back.fragment.null_entry == 1 && back.stage.entry == "vs_main" && back.depth_stencil.bias == -7);
+    CHECK(back.buffers[0].attrs[1].offset == 12 && back.targets[0].color.dst == 5);
+    for (size_t cut = 0; cut < enc.size(); ++cut) CHECK(!decode_replay_pipeline(enc.data(), cut, &back));
+    std::vector<uint8_t> extra = enc;
+    extra.push_back(0);
+    CHECK(!decode_replay_pipeline(extra.data(), extra.size(), &back));
+
+    ReplayPipeline c;
+    c.kind = kReplayCompute;
+    c.stage = {replay_pack_module_key(0x99, 4), 0, "cs_main"};
+    const std::vector<uint8_t> cenc = encode_replay_pipeline(c);
+    CHECK(decode_replay_pipeline(cenc.data(), cenc.size(), &back) && back.kind == kReplayCompute && back.has_layout == 0);
+    CHECK(encode_replay_pipeline(back) == cenc);
+    CHECK(replay_pack_module_key(0x99, 4) != replay_pack_module_key(0x99, 0));
+
+    ReplayModule mp;
+    mp.key = r.stage.module;
+    mp.kind = kReplayModulePack;
+    mp.pack_hash = 0x1234;
+    ReplayModule mt;
+    mt.key = r.fragment.module;
+    mt.kind = kReplayModuleText;
+    mt.text = "@fragment fn f() {}";
+    ReplayModule mc;
+    mc.key = c.stage.module;
+    mc.pack_hash = 0x99;
+    mc.shift = 4;
+
+    ReplayRecorder rec;
+    CHECK(rec.note(r, {mp, mt}));
+    CHECK(!rec.note(r, {mp, mt}));  // the same descriptor again
+    CHECK(rec.take_dirty() && !rec.take_dirty());
+    const ReplayFile f = rec.snapshot(0xabc);
+    CHECK(f.records.size() == 1 && f.modules.size() == 2);
+    const std::vector<uint8_t> bytes = encode_replay_file(f);
+    ReplayFile g;
+    std::string err;
+    CHECK(decode_replay_file(bytes.data(), bytes.size(), 0xabc, &g, &err));
+    CHECK(g.records.size() == 1 && g.records[0] == enc && g.modules.size() == 2);
+    CHECK(!decode_replay_file(bytes.data(), bytes.size(), 0xabd, &g, &err) && err.find("pack") != std::string::npos);
+    std::vector<uint8_t> bad = bytes;
+    bad[bad.size() / 2] ^= 1;
+    CHECK(!decode_replay_file(bad.data(), bad.size(), 0xabc, &g, &err));
+    bad = bytes;
+    bad[8] = static_cast<uint8_t>(kReplayLayoutVersion + 1);  // layout version, checksum fixed up
+    const uint64_t sum = replay_fnv1a64(bad.data(), bad.size() - 8);
+    std::memcpy(bad.data() + bad.size() - 8, &sum, 8);
+    CHECK(!decode_replay_file(bad.data(), bad.size(), 0xabc, &g, &err) && err.find("layout") != std::string::npos);
+    CHECK(!decode_replay_file(bytes.data(), bytes.size() - 1, 0xabc, &g, &err));
+
+    // Next run: the loaded file is replayed; the title reaches the compute pipeline first, then the render one.
+    ReplayRecorder next;
+    ReplayFile loaded;
+    CHECK(decode_replay_file(bytes.data(), bytes.size(), 0xabc, &loaded, &err));
+    next.load(std::move(loaded));
+    CHECK(next.loaded_count() == 1);
+    ReplayPipeline lp;
+    std::vector<ReplayModule> lm;
+    CHECK(next.loaded_record(0, &lp, &lm) && encode_replay_pipeline(lp) == enc && lm.size() == 2);
+    CHECK(lm[0].kind == kReplayModulePack && lm[1].text == mt.text);
+    next.mark_loaded(0, 2);
+    CHECK(next.note(c, {mc}));
+    CHECK(next.snapshot(0xabc).records.size() == 2);  // the unreached render record is kept, after this run's
+    CHECK(next.snapshot(0xabc).records[0] == cenc);
+    CHECK(next.note(r, {mp, mt}));
+    const ReplayRecorder::Counts n = next.counts();
+    CHECK(n.recorded == 2 && n.hits == 1 && n.ready_hits == 1);
+    const ReplayFile s2 = next.snapshot(0xabc);
+    CHECK(s2.records.size() == 2 && s2.records[0] == cenc && s2.records[1] == enc && s2.modules.size() == 3);
+
+    // A record whose replay build failed is not carried on.
+    ReplayRecorder third;
+    third.load(next.snapshot(0xabc));
+    third.mark_loaded(1, 3);
+    CHECK(third.snapshot(0xabc).records.size() == 1);
+}
+
 int main() {
     test_memory_model();
     test_present_model();
@@ -3384,6 +3698,8 @@ int main() {
     test_binding_access_model();
     test_rt_prelude_model();
     test_reorder_window_model();
+    test_pipeline_replay_model();
+    test_pipeline_join_model();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
