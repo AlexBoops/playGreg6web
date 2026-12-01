@@ -48,6 +48,7 @@
 #include "gpu/native_exec/blit_model.h"
 #include "gpu/native_exec/window_script.h"
 #include "gpu/native_exec/blob_cache.h"
+#include "gpu/native_exec/compile_cap_model.h"
 #include "gpu/native_exec/clear_model.h"
 #include "gpu/native_exec/dispatch_watch_model.h"
 #include "gpu/native_exec/binding_fit_model.h"
@@ -96,18 +97,28 @@ std::atomic<int64_t> g_compile_pending{0};
 // Synchronous pipeline creations in progress (CreateRenderPipeline / CreateComputePipeline on the executor
 // thread). With g_compile_pending they are the "compiles in flight" the host memory attribution measures
 // the private-commit footprint of (os/host_memory.h).
-std::atomic<int64_t> g_compile_sync{0};
+// Compiles running now against the cap (compile_cap_model.h): shader jobs a worker has started, async pipelines
+// Dawn is compiling (until their callback ran), replay builders and the synchronous creations. This is the number
+// the parity guard reads (host_memory.compile.max_in_flight); a queued shader job costs no compile memory and is
+// not in it (g_compile_pending, which compile_idle() reads, has them). Process-wide like g_compile_pending: a late
+// callback of a torn-down executor must find it alive.
+CompileGate g_gate;
+std::atomic<bool> g_shader_jobs_stop{false};  // a shader job waiting for a compile slot gives up when set
+std::atomic<uint64_t> g_slot_timeouts{0};     // shader jobs that started past the cap (no slot freed in time)
+// Slots are freed when the executor thread delivers a pipeline's callback; that thread may itself be waiting for the
+// job (a draw that needs the shader), so a job waits this long for a slot and then runs anyway.
+constexpr uint64_t kShaderSlotWaitNs = 100ull * 1000000ull;
 uint64_t compiles_in_flight() {
-    const int64_t n = g_compile_pending.load(std::memory_order_relaxed) + g_compile_sync.load(std::memory_order_relaxed);
+    const int64_t n = g_gate.inflight();
     return n > 0 ? static_cast<uint64_t>(n) : 0;
 }
 struct SyncCompileScope {
     SyncCompileScope() {
-        g_compile_sync.fetch_add(1, std::memory_order_relaxed);
+        g_gate.begin();
         playgta6::os::host_memory_compile_observe(compiles_in_flight());
     }
     ~SyncCompileScope() {
-        g_compile_sync.fetch_sub(1, std::memory_order_relaxed);
+        g_gate.end();
         playgta6::os::host_memory_compile_observe(compiles_in_flight());
     }
 };
@@ -1170,9 +1181,13 @@ struct NativeExecutor::Impl {
         std::optional<PlEntry> layout;
         ShaderRef a, b;  // vertex + fragment, or compute
         bool replay = false;  // queued by a device-loss recovery's replay: its build counts as a recompile
+        bool gated = false;   // held back by the compile cap (not by its shaders)
     };
     std::unordered_map<uint32_t, DeferredPipe> deferred_render, deferred_compute;
     uint64_t deferred_seen_completed = 0;
+    // Compile concurrency cap (compile_cap_model.h, g_gate): what pump_deferred saw of the finished compiles.
+    uint64_t deferred_seen_ended = 0;
+    uint64_t gate_events_ns = 0;
     // Uncaptured device errors raised on a shader worker thread: drained into the stats by the queue thread.
     std::mutex worker_error_mu;
     std::vector<std::string> worker_errors;  // the first few messages
@@ -3620,6 +3635,7 @@ struct NativeExecutor::Impl {
         compute_pipelines.clear();
         deferred_render.clear();
         deferred_compute.clear();
+        g_gate.reset();  // the lost device's compiles never call back
         bind_groups.clear();
         dummy_buffers.clear();
         dummy_samplers.clear();
@@ -6017,7 +6033,21 @@ struct NativeExecutor::Impl {
             ++stats.shader_async_queued;
             g_compile_pending.fetch_add(1, std::memory_order_relaxed);
             shader_workers.submit([dev = device, pk = pack, e] {
+                const uint64_t t0 = now_ns();
+                while (!g_gate.try_begin()) {  // a compile slot (compile_cap_model.h)
+                    if (g_shader_jobs_stop.load(std::memory_order_relaxed)) {  // the executor is going away
+                        g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    if (now_ns() - t0 > kShaderSlotWaitNs) {
+                        g_gate.begin();
+                        g_slot_timeouts.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
                 materialize_on_worker(dev, pk, *e);
+                g_gate.end();
                 g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
             });
             return true;
@@ -7434,8 +7464,10 @@ struct NativeExecutor::Impl {
         deferred_render.erase(h.id);
         const bool vs_away = shader_on_worker(vs);
         const bool fs_away = shader_on_worker(fs);
-        if (vs_away || fs_away) {
-            // Built once both shaders are ready (pump_deferred / a draw that needs it within budget).
+        const bool gated = !vs_away && !fs_away && compile_gated();
+        if (vs_away || fs_away || gated) {
+            // Built once both shaders are ready and a compile slot is free (pump_deferred / a draw that needs it
+            // within budget).
             RenderPipelineEntry e;
             e.pending = std::make_shared<PendingPipe>();
             e.deferred = true;
@@ -7447,7 +7479,7 @@ struct NativeExecutor::Impl {
             e.perf_hash = fs && fs->hash ? fs->hash : vs->hash;
             e.quarantined_hash = quarantined_stage(fs ? fs->hash : 0, vs->hash);
             render_pipelines[h.id] = std::move(e);
-            defer_pipeline(deferred_render, h.id, p, pl, std::move(vs), std::move(fs));
+            defer_pipeline(deferred_render, h.id, p, pl, std::move(vs), std::move(fs), gated);
             return true;
         }
         if (!build_render_pipeline2(h, pl, *vs, fs.get())) return false;
@@ -7455,8 +7487,15 @@ struct NativeExecutor::Impl {
         return true;
     }
 
+    // True when a pipeline created now would start a compile past the cap: it waits for a free slot instead.
+    bool compile_gated() {
+        if (!options.async_pipelines || replaying || !g_gate.full()) return false;
+        ++stats.compile_gated;
+        return true;
+    }
+
     void defer_pipeline(std::unordered_map<uint32_t, DeferredPipe>& m, uint32_t id, const Packet& p, const PlEntry* pl,
-                        ShaderRef a, ShaderRef b) {
+                        ShaderRef a, ShaderRef b, bool gated = false) {
         DeferredPipe d;
         d.opcode = p.opcode;
         d.payload.assign(p.payload, p.payload + p.payload_bytes);
@@ -7464,6 +7503,7 @@ struct NativeExecutor::Impl {
         d.a = std::move(a);
         d.b = std::move(b);
         d.replay = replaying;
+        d.gated = gated;
         m[id] = std::move(d);
         ++stats.pipelines_deferred;
         stats.pipelines_deferred_max = std::max<uint64_t>(stats.pipelines_deferred_max, deferred_render.size() + deferred_compute.size());
@@ -7750,11 +7790,13 @@ struct NativeExecutor::Impl {
             return;
         }
         g_compile_pending.fetch_add(1, std::memory_order_relaxed);
+        g_gate.begin();
         e->future = device.CreateRenderPipelineAsync(
             &rd, wgpu::CallbackMode::AllowProcessEvents,
             [state, rec = replay_rec, cap](
                 wgpu::CreatePipelineAsyncStatus s, wgpu::RenderPipeline pl, wgpu::StringView msg) {
                 g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
+                g_gate.end();  // the compile's slot (ProcessEvents delivers this)
                 state->done = true;
                 state->status = s;
                 if (s == wgpu::CreatePipelineAsyncStatus::Success) state->render = std::move(pl);
@@ -7774,11 +7816,13 @@ struct NativeExecutor::Impl {
             return;
         }
         g_compile_pending.fetch_add(1, std::memory_order_relaxed);
+        g_gate.begin();
         e->future = device.CreateComputePipelineAsync(
             &cd, wgpu::CallbackMode::AllowProcessEvents,
             [state, rec = replay_rec, cap](
                 wgpu::CreatePipelineAsyncStatus s, wgpu::ComputePipeline pl, wgpu::StringView msg) {
                 g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
+                g_gate.end();  // the compile's slot (ProcessEvents delivers this)
                 state->done = true;
                 state->status = s;
                 if (s == wgpu::CreatePipelineAsyncStatus::Success) state->compute = std::move(pl);
@@ -8039,8 +8083,11 @@ struct NativeExecutor::Impl {
                 continue;
             }
             replay_rec->mark_loaded(i, 1);
+            while (!run.stop.load() && !g_gate.try_begin()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            if (run.stop.load()) break;
             const uint64_t t0 = now_ns();
             const int r = replay_build(run, p, mods);  // 1 built, 0 failed, 2 the title created it first, -1 stopped
+            g_gate.end();
             if (r < 0) break;
             run.build_ns += now_ns() - t0;
             replay_rec->mark_loaded(i, r ? 2 : 3);
@@ -8283,7 +8330,7 @@ struct NativeExecutor::Impl {
             stats.shader_async_wait_ns += now_ns() - t0;
             if (!ok) return false;
         }
-        build_deferred(compute, slot.deferred_id);
+        build_deferred(compute, slot.deferred_id, true);
         return true;
     }
 
@@ -8300,12 +8347,14 @@ struct NativeExecutor::Impl {
 
     // Replays a deferred pipeline packet with its captured layout and shaders. A failure (the
     // packet's own validation) leaves a failed entry: draws / dispatches with it are dropped and counted.
-    void build_deferred(bool compute, uint32_t id) {
+    // `forced`: a draw / dispatch needs it now, so it starts past the compile cap.
+    void build_deferred(bool compute, uint32_t id, bool forced = false) {
         auto& m = compute ? deferred_compute : deferred_render;
         auto it = m.find(id);
         if (it == m.end()) return;
         DeferredPipe d = std::move(it->second);
         m.erase(it);
+        if (forced && d.gated && g_gate.full()) ++stats.compile_gated_forced;
         // A recovery's pipeline built after its replay (its shader was on a worker): a recompile too.
         struct RecompileScope {
             Impl* self;
@@ -8347,21 +8396,34 @@ struct NativeExecutor::Impl {
         }
     }
 
-    // Between packets: builds every deferred pipeline whose shaders finished, so Dawn starts
-    // compiling it ahead of its first use. Cheap when no worker finished anything since the last call.
+    // Between packets: builds the deferred pipelines whose shaders finished while a compile slot is free
+    // (compile_cap_model.h), so Dawn starts compiling them ahead of first use. Cheap when no worker and no
+    // compile finished anything since the last call.
     void pump_deferred() {
         drain_worker_errors();
         if (deferred_render.empty() && deferred_compute.empty()) return;
+        if (g_gate.cap() && g_gate.full()) {  // the finished compiles' callbacks arrive on ProcessEvents
+            const uint64_t t = now_ns();
+            if (t - gate_events_ns >= 2000000ull) {
+                gate_events_ns = t;
+                instance.ProcessEvents();
+            }
+        }
         const uint64_t done = shader_workers.completed();
-        if (done == deferred_seen_completed) return;
+        const uint64_t ended = g_gate.ended();
+        if (done == deferred_seen_completed && ended == deferred_seen_ended) return;
         deferred_seen_completed = done;
+        deferred_seen_ended = ended;
         std::vector<uint32_t> ids;
         for (int pass = 0; pass < 2; ++pass) {
             const bool compute = pass == 1;
             ids.clear();
             for (const auto& [id, d] : compute ? deferred_compute : deferred_render)
                 if (shader_ready(d.a) && shader_ready(d.b)) ids.push_back(id);
-            for (uint32_t id : ids) build_deferred(compute, id);
+            for (uint32_t id : ids) {
+                if (g_gate.full()) return;  // the rest is retried when a compile ends
+                build_deferred(compute, id);
+            }
         }
     }
 
@@ -8569,7 +8631,9 @@ struct NativeExecutor::Impl {
         if (cit == shaders.end()) return fail("unknown compute shader module " + std::to_string(h.cs_module_id));
         ShaderRef cs = cit->second;
         deferred_compute.erase(h.id);
-        if (shader_on_worker(cs)) {
+        const bool cs_away = shader_on_worker(cs);
+        const bool gated = !cs_away && compile_gated();
+        if (cs_away || gated) {
             ComputePipelineEntry ce;
             ce.pending = std::make_shared<PendingPipe>();
             ce.deferred = true;
@@ -8579,7 +8643,7 @@ struct NativeExecutor::Impl {
             compute_pipelines[h.id] = std::move(ce);
             compute_meta.erase(h.id);  // known once built (the remap needs the WGSL's group 0 bindings)
             note_compute_hash(h.id, *cs);
-            defer_pipeline(deferred_compute, h.id, p, pl, std::move(cs), nullptr);
+            defer_pipeline(deferred_compute, h.id, p, pl, std::move(cs), nullptr, gated);
             return true;
         }
         return build_compute_pipeline2(h, pl, *cs);
@@ -14717,6 +14781,9 @@ std::unique_ptr<NativeExecutor> NativeExecutor::create(const ExecutorOptions& op
     if (!error) error = &local_error;
     auto impl = std::make_unique<Impl>();
     g_compile_pending.store(0, std::memory_order_relaxed);
+    g_gate.clear();
+    g_shader_jobs_stop.store(false, std::memory_order_relaxed);
+    g_slot_timeouts.store(0, std::memory_order_relaxed);
     impl->options = options;
     impl->journal_init_budget();
     {
@@ -14725,6 +14792,20 @@ std::unique_ptr<NativeExecutor> NativeExecutor::create(const ExecutorOptions& op
         parse_pipe_wait_ms(std::getenv("PG6_PIPELINE_WAIT_MS"), &fr);
         parse_pipe_wait_ms(std::getenv("PG6_PIPELINE_WAIT_FULLSCREEN_MS"), &fs);
         impl->pipe_budget.configure(fr, fs);
+    }
+    {
+        // The compile cap: --compile-concurrency / PG6_COMPILE_CONCURRENCY, else from the machine's RAM.
+        const uint64_t ram = playgta6::os::total_physical_bytes();
+        const CompileCap cc = resolve_compile_cap(options.compile_concurrency, std::getenv("PG6_COMPILE_CONCURRENCY"), ram);
+        g_gate.configure(cc.cap);
+        impl->stats.compile_cap = cc.cap;
+        impl->stats.compile_cap_source = compile_cap_source_name(cc.source);
+        impl->stats.compile_cap_ram_mb = ram >> 20;
+        impl->stats.replay_threads_requested = options.pipeline_replay_threads;
+        impl->options.pipeline_replay_threads = clamp_to_compile_cap(options.pipeline_replay_threads, cc.cap);
+        std::fprintf(stderr, "[native_exec] compile cap: %s (%s, %llu MiB RAM), pipeline replay builders %u of %u\n",
+                     cc.cap ? std::to_string(cc.cap).c_str() : "unbounded", compile_cap_source_name(cc.source),
+                     static_cast<unsigned long long>(ram >> 20), impl->options.pipeline_replay_threads, options.pipeline_replay_threads);
     }
     impl->overlay_on = options.overlay;
     if (!impl->init(status, error)) return nullptr;
@@ -14756,6 +14837,7 @@ NativeExecutor::NativeExecutor(std::unique_ptr<Impl> impl) : impl_(std::move(imp
 
 NativeExecutor::~NativeExecutor() {
     if (impl_) impl_->shot_join();
+    g_shader_jobs_stop.store(true, std::memory_order_relaxed);  // jobs waiting for a compile slot give up
     if (impl_) impl_->shader_workers.stop();  // before the device goes: a running compile finishes first
     if (impl_) impl_->replay_end();           // the replay builders too; then this run's descriptors are saved
     if (impl_) impl_->stall_shutdown();       // the watcher must not remove a device that is being torn down
@@ -14969,6 +15051,8 @@ void NativeExecutor::attach_guest_memory(const GuestMemory& memory) { impl_->gue
 
 uint64_t NativeExecutor::frame_count() const { return impl_->frame_count; }
 void NativeExecutor::Impl::snapshot_blob_stats() {
+    stats.compile_inflight_max = static_cast<uint64_t>(g_gate.max_inflight());
+    stats.compile_slot_timeouts = g_slot_timeouts.load(std::memory_order_relaxed);
     const BlobCacheStats b = blob_cache.stats();
     stats.blob_cache_enabled = b.enabled;
     stats.blob_cache_dir = b.dir;
@@ -15369,6 +15453,15 @@ std::string NativeExecutor::stats_json() const {
     num("limits_raised", st.limits_raised ? 1 : 0);
     num("async_pipelines", st.async_pipelines);
     num("async_pipeline_waits", st.async_pipeline_waits);
+    num("compile_cap", st.compile_cap);
+    j += "\"compile_cap_source\": \"" + st.compile_cap_source + "\", ";
+    num("compile_cap_ram_mb", st.compile_cap_ram_mb);
+    num("compile_gated", st.compile_gated);
+    num("compile_gated_forced", st.compile_gated_forced);
+    num("compile_in_flight_max", st.compile_inflight_max);
+    num("compile_guard_limit", kBrowserCompileBudget);
+    num("compile_slot_timeouts", st.compile_slot_timeouts);
+    num("replay_threads_requested", st.replay_threads_requested);
     num("async_pipeline_wait_ns", st.async_pipeline_wait_ns);
     num("pipeline_pending_skips", st.pipeline_pending_skips);
     num("remap_reflected_layouts", st.remap_reflected_layouts);
