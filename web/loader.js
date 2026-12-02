@@ -76,6 +76,13 @@ const HOST_ABI_IMPORT_NAMES = Object.freeze([
   'host_wgpu_submit',
 ]);
 const OPTIONAL_HOST_ABI_IMPORT_NAMES = Object.freeze(['host_httpfs_stat', 'host_httpfs_readv']);
+// Returns for optional host imports a host env lacks: Emscripten's MAIN_MODULE stub for an undefined
+// import calls itself until the stack overflows; these keep the runtime on its non-batched path.
+const OPTIONAL_HOST_ABI_FALLBACKS = Object.freeze({ host_httpfs_stat: () => -38n, host_httpfs_readv: () => -1 });
+function hostAbiImportFn(hostEnv, name) {
+  if (typeof hostEnv[name] === 'function') return hostEnv[name];
+  return Object.prototype.hasOwnProperty.call(OPTIONAL_HOST_ABI_FALLBACKS, name) ? OPTIONAL_HOST_ABI_FALLBACKS[name] : null;
+}
 const ALL_HOST_ABI_IMPORT_NAMES = Object.freeze([
   ...HOST_ABI_IMPORT_NAMES,
   ...OPTIONAL_HOST_ABI_IMPORT_NAMES,
@@ -2763,9 +2770,8 @@ function createPatchedPthreadEnv(baseEnv, hostEnv, requiredHostNames) {
     }
     for (let i = 0; i < targetNames.length; i += 1) {
       const name = targetNames[i];
-      if (typeof hostEnv[name] !== 'function') {
-        continue;
-      }
+      const hostFn = hostAbiImportFn(hostEnv, name);
+      if (!hostFn) continue;
       let existing;
       try {
         existing = cloned[name];
@@ -2774,7 +2780,7 @@ function createPatchedPthreadEnv(baseEnv, hostEnv, requiredHostNames) {
       }
       if (typeof existing !== 'function' || existing.stub === true) {
         Object.defineProperty(cloned, name, {
-          value: hostEnv[name],
+          value: hostFn,
           writable: true,
           configurable: true,
           enumerable: true,
@@ -2792,17 +2798,16 @@ function createPatchedPthreadEnv(baseEnv, hostEnv, requiredHostNames) {
   // so those wrappers resolve.
   for (let i = 0; i < targetNames.length; i += 1) {
     const name = targetNames[i];
-    if (typeof hostEnv[name] !== 'function') {
-      continue;
-    }
+    const hostFn = hostAbiImportFn(hostEnv, name);
+    if (!hostFn) continue;
     try {
       const desc = Reflect.getOwnPropertyDescriptor(baseEnv, name);
       if (desc && 'value' in desc && typeof desc.value === 'function' && desc.value.stub === true) {
         if (desc.writable) {
-          baseEnv[name] = hostEnv[name];
+          baseEnv[name] = hostFn;
         } else if (desc.configurable) {
           Object.defineProperty(baseEnv, name, {
-            value: hostEnv[name],
+            value: hostFn,
             writable: true,
             configurable: true,
             enumerable: desc.enumerable !== false,
@@ -2823,20 +2828,15 @@ function createPatchedPthreadEnv(baseEnv, hostEnv, requiredHostNames) {
         typeof prop === 'string' &&
         ALL_HOST_ABI_IMPORT_SET.has(prop) &&
         (!requiredHostNames || requiredHostNames.has(prop));
+      const hostFn = isTargetHost ? hostAbiImportFn(hostEnv, prop) : null;
       let existing;
       try {
         existing = Reflect.get(target, prop, receiver);
       } catch (err) {
-        if (isTargetHost && typeof hostEnv[prop] === 'function') {
-          return hostEnv[prop];
-        }
+        if (hostFn) return hostFn;
         throw err;
       }
-      if (isTargetHost && typeof hostEnv[prop] === 'function') {
-        if (typeof existing !== 'function' || existing.stub === true) {
-          return hostEnv[prop];
-        }
-      }
+      if (hostFn && (typeof existing !== 'function' || existing.stub === true)) return hostFn;
       return existing;
     },
   });
@@ -2869,9 +2869,8 @@ function patchPthreadWasmImports(wasmModuleOrBytes, rawImports, wasmNs, hostImpo
     }
     const synthesizedEnv = {};
     requiredHostNames.forEach((name) => {
-      if (typeof hostEnv[name] === 'function') {
-        synthesizedEnv[name] = hostEnv[name];
-      }
+      const hostFn = hostAbiImportFn(hostEnv, name);
+      if (hostFn) synthesizedEnv[name] = hostFn;
     });
     const patchedImports = Object.assign({}, rawImports);
     patchedImports.env = synthesizedEnv;
