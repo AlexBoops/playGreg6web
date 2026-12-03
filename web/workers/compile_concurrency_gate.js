@@ -30,6 +30,21 @@
   const DEFAULT_BROWSER_MEGA_SHADER_WGSL_BYTES = 192 * 1024;
   const DEFAULT_BROWSER_MAX_CONSECUTIVE_RENDERS_BEFORE_COMPUTE = 2;
 
+  // Opt-in lazy PSO compile policy (#2419, lazy_pso_compile.js); null when the sibling is unavailable.
+  function resolveLazyPsoModule() {
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6LazyPsoCompile) return globalThis.PlayGta6LazyPsoCompile;
+    try {
+      if (typeof importScripts === 'function') {
+        importScripts('./lazy_pso_compile.js');
+        return (typeof globalThis !== 'undefined' && globalThis.PlayGta6LazyPsoCompile) || null;
+      }
+      if (typeof require === 'function') return require('./lazy_pso_compile.js');
+    } catch (_) {
+      // Optional sibling module.
+    }
+    return null;
+  }
+
   const GATE_PRIORITY = Object.freeze({
     BACKGROUND: -10,
     PREWARM: -10,
@@ -1225,6 +1240,8 @@
             (Array.isArray(host._recordedReadbacks) && host._recordedReadbacks.length > 0)
         );
     }
+    const lazyPsoMod = resolveLazyPsoModule();
+    if (lazyPsoMod) lazyPsoMod.applyLazyPsoCompile(asyncCacheOpts, opts, { isBrowser, hasExplicitConcurrency });
     return asyncCacheOpts;
   }
 
