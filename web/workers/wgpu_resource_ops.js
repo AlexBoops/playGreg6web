@@ -3103,11 +3103,13 @@
         typeof processor._liveTextureBytes === 'number' && processor._liveTextureBytes > 0
           ? processor._liveTextureBytes
           : 0;
-      const pendingDirectBytes =
-        typeof processor._pendingDeferredDestroyBytes === 'number' &&
-        processor._pendingDeferredDestroyBytes > 0
-          ? processor._pendingDeferredDestroyBytes
-          : 0;
+      const queuedDirectBytes =
+        typeof processor._queuedDeferredDestroyBytes === 'number'
+          ? Math.max(0, processor._queuedDeferredDestroyBytes)
+          : typeof processor._pendingDeferredDestroyBytes === 'number' &&
+              processor._pendingDeferredDestroyBytes > 0
+            ? processor._pendingDeferredDestroyBytes
+            : 0;
       const pendingRegistryBytes =
         processor.resourceRegistry &&
         typeof processor.resourceRegistry._pendingRetireBytes === 'number' &&
@@ -3120,7 +3122,7 @@
         processor.resourceTable._pendingDeferredDestroyBytes > 0
           ? processor.resourceTable._pendingDeferredDestroyBytes
           : 0;
-      const deferredDestroyBytes = pendingDirectBytes + pendingRegistryBytes + pendingTableBytes;
+      const deferredDestroyBytes = queuedDirectBytes + pendingRegistryBytes + pendingTableBytes;
 
       const pressureThreshold =
         typeof processor._stallVramPressureBytes === 'number' &&
@@ -3134,8 +3136,14 @@
           : STALL_TEXTURE_CHURN_INTERVAL;
 
       const overPressure = liveTexBytes + deferredDestroyBytes >= pressureThreshold;
+      const overPressureMinDeferredBytes = Math.min(
+        HIGH_PRESSURE_DEFERRED_GPU_DESTROY_BYTES,
+        Math.floor(pressureThreshold / 2)
+      );
+      const urgentOverPressure =
+        overPressure && deferredDestroyBytes >= overPressureMinDeferredBytes;
       const hitInterval = nextOps >= churnInterval;
-      if (!overPressure && !hitInterval) {
+      if (!urgentOverPressure && !hitInterval) {
         return null;
       }
 
@@ -3959,6 +3967,7 @@
       if (len === 1) return 0;
 
       const consecutiveGraphics = processor._consecutiveGraphicsRangedCompiles || 0;
+      const consecutiveCompute = processor._consecutiveComputeRangedCompiles || 0;
       const defaultGraphicsQuota = isNodeNonBrowserRuntimeLocal()
         ? DEFAULT_MAX_CONSECUTIVE_GRAPHICS_RANGED_SHADERS
         : DEFAULT_BROWSER_MAX_CONSECUTIVE_GRAPHICS_RANGED_SHADERS;
@@ -3967,9 +3976,15 @@
         processor._maxConsecutiveGraphicsRangedShaders > 0
           ? processor._maxConsecutiveGraphicsRangedShaders
           : defaultGraphicsQuota;
-      const quotaReached = consecutiveGraphics >= graphicsQuota;
+      const computeQuota =
+        typeof processor._maxConsecutiveComputeRangedShaders === 'number' &&
+        processor._maxConsecutiveComputeRangedShaders > 0
+          ? processor._maxConsecutiveComputeRangedShaders
+          : DEFAULT_BROWSER_MAX_CONSECUTIVE_GRAPHICS_RANGED_SHADERS;
+      const graphicsQuotaReached = consecutiveGraphics >= graphicsQuota;
+      const computeQuotaReached = consecutiveCompute >= computeQuota;
 
-      if (quotaReached) {
+      if (graphicsQuotaReached) {
         let bestComputeIdx = -1;
         let bestComputeDemand = false;
         let bestComputeBytes = Number.MAX_SAFE_INTEGER;
@@ -3979,6 +3994,7 @@
           if (!cand || cand.isGraphics !== false) continue;
           const candBytes =
             typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
+          // Never promote >= 256 KiB mega compute shaders ahead of normal (< 256 KiB) shaders.
           if (candBytes >= DEFAULT_MEGA_SHADER_COMPILE_BYTES) continue;
           const candDemand = cand.demandPromoted === true;
           const candSeq = typeof cand.seq === 'number' ? cand.seq : i;
@@ -4000,6 +4016,37 @@
         }
       }
 
+      if (computeQuotaReached) {
+        let bestGraphicsIdx = -1;
+        let bestGraphicsDemand = false;
+        let bestGraphicsBytes = Number.MAX_SAFE_INTEGER;
+        let bestGraphicsSeq = Number.MAX_SAFE_INTEGER;
+        for (let i = 0; i < len; i += 1) {
+          const cand = q[i];
+          if (!cand || cand.isGraphics === false) continue;
+          const candBytes =
+            typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
+          if (candBytes >= DEFAULT_MEGA_SHADER_COMPILE_BYTES) continue;
+          const candDemand = cand.demandPromoted === true;
+          const candSeq = typeof cand.seq === 'number' ? cand.seq : i;
+          if (
+            bestGraphicsIdx === -1 ||
+            (candDemand && !bestGraphicsDemand) ||
+            (candDemand === bestGraphicsDemand &&
+              (candBytes < bestGraphicsBytes ||
+                (candBytes === bestGraphicsBytes && candSeq < bestGraphicsSeq)))
+          ) {
+            bestGraphicsIdx = i;
+            bestGraphicsDemand = candDemand;
+            bestGraphicsBytes = candBytes;
+            bestGraphicsSeq = candSeq;
+          }
+        }
+        if (bestGraphicsIdx !== -1) {
+          return bestGraphicsIdx;
+        }
+      }
+
       let bestIdx = 0;
       let best = q[0];
       for (let i = 1; i < len; i += 1) {
@@ -4012,14 +4059,23 @@
           cand && typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
         const bestBytes =
           best && typeof best.byteLength === 'number' ? best.byteLength : Number.MAX_SAFE_INTEGER;
+        const candNonMega = candBytes < DEFAULT_MEGA_SHADER_COMPILE_BYTES;
+        const bestNonMega = bestBytes < DEFAULT_MEGA_SHADER_COMPILE_BYTES;
+        const candDemandNonMega = candDemand && candNonMega;
+        const bestDemandNonMega = bestDemand && bestNonMega;
         const candSeq = cand && typeof cand.seq === 'number' ? cand.seq : i;
         const bestSeq = best && typeof best.seq === 'number' ? best.seq : bestIdx;
         if (
-          (candGraphics && !bestGraphics) ||
-          (candGraphics === bestGraphics &&
-            ((candDemand && !bestDemand) ||
-              (candDemand === bestDemand &&
-                (candBytes < bestBytes || (candBytes === bestBytes && candSeq < bestSeq)))))
+          (candNonMega && !bestNonMega) ||
+          (candNonMega === bestNonMega &&
+            ((candDemandNonMega && !bestDemandNonMega) ||
+              (candDemandNonMega === bestDemandNonMega &&
+                ((candGraphics && !bestGraphics) ||
+                  (candGraphics === bestGraphics &&
+                    ((candDemand && !bestDemand) ||
+                      (candDemand === bestDemand &&
+                        (candBytes < bestBytes ||
+                          (candBytes === bestBytes && candSeq < bestSeq)))))))))
         ) {
           bestIdx = i;
           best = cand;
@@ -4042,7 +4098,24 @@
       }
       if (best && best.isGraphics === false) {
         processor._consecutiveGraphicsRangedCompiles = 0;
+        let hasWaitingNonMegaGraphics = false;
+        for (let i = 0; i < q.length; i += 1) {
+          const item = q[i];
+          if (
+            item &&
+            item.isGraphics !== false &&
+            typeof item.byteLength === 'number' &&
+            item.byteLength < DEFAULT_MEGA_SHADER_COMPILE_BYTES
+          ) {
+            hasWaitingNonMegaGraphics = true;
+            break;
+          }
+        }
+        processor._consecutiveComputeRangedCompiles = hasWaitingNonMegaGraphics
+          ? (processor._consecutiveComputeRangedCompiles || 0) + 1
+          : 0;
       } else if (best) {
+        processor._consecutiveComputeRangedCompiles = 0;
         let hasWaitingNonMegaCompute = false;
         for (let i = 0; i < q.length; i += 1) {
           const item = q[i];
@@ -5079,7 +5152,8 @@
           processor._dispatchExtensionPacket(rec.opcode, view, 0, rec.payload.byteLength);
         }
         if (rec.promotedDemand === true && processor.asyncPipelineCache) {
-          const targetKind = rec.kind === 'compute' ? 'compute' : 'render';
+          const targetKind =
+            rec.kind === 'compute' || rec.kind === 'compute2' ? 'compute' : 'render';
           if (typeof processor.asyncPipelineCache.promoteOnDraw === 'function') {
             processor.asyncPipelineCache.promoteOnDraw(rec.id, targetKind);
           } else if (typeof processor.asyncPipelineCache.promote === 'function') {
