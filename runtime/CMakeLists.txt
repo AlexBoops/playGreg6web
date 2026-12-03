@@ -79,6 +79,7 @@ add_library(playgta6_core STATIC
     gpu/pso_cache.cpp
     gpu/descriptor_heap.cpp
     gpu/state_bridge.cpp
+    gpu/state_bridge_format_helpers.cpp
     gpu/d3d12_guest_objects.cpp
     gpu/d3d12_xs_exports.cpp
     gpu/d3d12_guest_resources.cpp
@@ -606,6 +607,10 @@ else()
     add_executable(test_int_storage_redirect ../tests/test_int_storage_redirect.cpp)
     target_link_libraries(test_int_storage_redirect PRIVATE playgta6_core)
     add_test(NAME test_int_storage_redirect COMMAND test_int_storage_redirect)
+
+    add_executable(test_bridge_object_lifetime ../tests/test_bridge_object_lifetime.cpp)
+    target_link_libraries(test_bridge_object_lifetime PRIVATE playgta6_core)
+    add_test(NAME test_bridge_object_lifetime COMMAND test_bridge_object_lifetime)
 
     add_executable(test_small_texture_pool ../tests/test_small_texture_pool.cpp)
     target_link_libraries(test_small_texture_pool PRIVATE playgta6_core)
