@@ -81,10 +81,8 @@ function resolveWgpuSiblingModule(globalKey, scriptRelPath) {
   return null;
 }
 
-const wgpuStagingPoolMod =
-  resolveWgpuSiblingModule('PlayGta6WgpuStagingPool', './wgpu_staging_pool.js') || {};
-const wgpuPresentSurfaceMod =
-  resolveWgpuSiblingModule('PlayGta6WgpuPresentSurface', './wgpu_present_surface.js') || {};
+const wgpuStagingPoolMod = resolveWgpuSiblingModule('PlayGta6WgpuStagingPool', './wgpu_staging_pool.js') || {};
+const wgpuPresentSurfaceMod = resolveWgpuSiblingModule('PlayGta6WgpuPresentSurface', './wgpu_present_surface.js') || {};
 const wgpuFallbackShadersMod =
   resolveWgpuSiblingModule('PlayGta6WgpuFallbackShaders', './wgpu_fallback_shaders.js') || {};
 const wgpuDeviceRecoveryMod =
@@ -96,11 +94,10 @@ const textureCopyTranscodeMod =
 const wgpuTextureTwinsMod =
   resolveWgpuSiblingModule('PlayGta6WgpuTextureTwins', './wgpu_texture_twins.js') || {};
 const wgpuPassAliasResolverMod = resolveWgpuSiblingModule('PlayGta6WgpuPassAliasResolver', './wgpu_pass_alias_resolver.js') || {};
-const wgpuPassDispatchMod =
-  resolveWgpuSiblingModule('PlayGta6WgpuPassDispatch', './wgpu_pass_dispatch.js') || {};
+const wgpuPassDispatchMod = resolveWgpuSiblingModule('PlayGta6WgpuPassDispatch', './wgpu_pass_dispatch.js') || {};
+const pipelineWarmListMod = resolveWgpuSiblingModule('PlayGta6PipelineWarmList', './pipeline_warm_list.js') || null;
 resolveWgpuSiblingModule('PlayGta6WgpuFrameBreakdown', './wgpu_frame_breakdown.js');
-const wgpuDiagnosticsSummaryMod =
-  resolveWgpuSiblingModule('PlayGta6WgpuDiagnosticsSummary', './wgpu_diagnostics_summary.js') || {};
+const wgpuDiagnosticsSummaryMod = resolveWgpuSiblingModule('PlayGta6WgpuDiagnosticsSummary', './wgpu_diagnostics_summary.js') || {};
 const wgpuBindGroupBudgetMod =
   resolveWgpuSiblingModule('PlayGta6WgpuBindGroupBudget', './wgpu_bind_group_budget.js') || {};
 const shaderModuleLruMod =
@@ -7172,6 +7169,7 @@ function createWgpuWorkerHandler(options = {}) {
   let boundPrewarmProcessor = null;
   let prewarmMsgRequestType = 'prewarm-task';
   const pendingPrewarmMessages = [];
+  const pipelineWarm = pipelineWarmListMod && pipelineWarmListMod.createWorkerAttacher(options, () => processor);
   let pendingPerfProfile = options.perfProfile !== undefined ? options.perfProfile : null;
   let pendingDisplayBounds = options.displayBounds !== undefined ? options.displayBounds : null;
 
@@ -7972,6 +7970,7 @@ function createWgpuWorkerHandler(options = {}) {
         throw new Error('device recovery returned no device');
       }
       acquiredDevice = acquired.device;
+      if (pipelineWarm) pipelineWarm.instrument(acquiredDevice);
       if (targetProcessor !== processor || targetProcessor.destroyed) {
         throw new Error('processor replaced or destroyed during recovery');
       }
@@ -8153,6 +8152,7 @@ function createWgpuWorkerHandler(options = {}) {
       subgroupMinSize,
       subgroupMaxSize,
     } = await requestNegotiatedDevice(adapter);
+    if (pipelineWarm) pipelineWarm.attach(device, initPayload);
     const format = navigator.gpu.getPreferredCanvasFormat();
     const ctx = canvas.getContext('webgpu');
 
