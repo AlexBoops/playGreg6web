@@ -44,6 +44,7 @@ add_library(playgta6_core STATIC
     os/vmem_backing.cpp
     os/threading.cpp
     os/thread_name.cpp
+    os/thread_state_table.cpp
     os/game_input.cpp
     os/httpfs_mailbox.cpp
     os/httpfs_pgim_reader.cpp
@@ -150,6 +151,10 @@ add_library(playgta6_core STATIC
     os/audio_downmix.cpp
     os/xapu_opus.cpp
 )
+if(EMSCRIPTEN)
+    # Only reached through -Wl,--wrap=emscripten_futex_wait (browser runtime link, tools/build_guest_wasm.py).
+    target_sources(playgta6_core PRIVATE os/thread_state_futex_wrap.cpp)
+endif()
 target_include_directories(playgta6_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
@@ -285,6 +290,8 @@ if(EMSCRIPTEN AND NOT PLAYGTA6_WASM_TESTS)
         # guest pool, grown on commit; sbrk is fenced below 4 GiB so malloc never enters it.
         -sMAXIMUM_MEMORY=16GB
         -Wl,--wrap=sbrk
+        # Stall poller (os/thread_state_table.h): which address each thread blocks on.
+        -Wl,--wrap=emscripten_futex_wait
         -sENVIRONMENT=worker
         -sERROR_ON_UNDEFINED_SYMBOLS=0
         -lexports.js
@@ -453,6 +460,10 @@ else()
     add_executable(test_win32_rtl ../tests/test_win32_rtl.cpp)
     target_link_libraries(test_win32_rtl PRIVATE playgta6_core)
     add_test(NAME playgta6_win32_rtl_tests COMMAND test_win32_rtl)
+
+    add_executable(test_thread_state_table ../tests/test_thread_state_table.cpp)
+    target_link_libraries(test_thread_state_table PRIVATE playgta6_core)
+    add_test(NAME playgta6_thread_state_table_tests COMMAND test_thread_state_table)
 
     add_executable(test_win32_sync ../tests/test_win32_sync.cpp)
     target_link_libraries(test_win32_sync PRIVATE playgta6_core)
