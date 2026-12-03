@@ -517,6 +517,7 @@
           processor._pendingRangedPipelines.delete(oldestId);
         }
       }
+      const prevPending = processor._pendingRangedPipelines.get(id);
       processor._pendingRangedPipelines.set(id, {
         id,
         kind,
@@ -526,6 +527,12 @@
         deviceGeneration: processor._deviceGeneration,
         deferredOnly,
         hadReadyShader: false,
+        pendingSinceMs:
+          prevPending && typeof prevPending.pendingSinceMs === 'number'
+            ? prevPending.pendingSinceMs
+            : typeof processor._getNowMs === 'function'
+              ? processor._getNowMs()
+              : Date.now(),
       });
       return { pending: true, deferredOnly };
     };
@@ -631,7 +638,103 @@
       }
     };
 
+    // #2419: every 10 s while ranged shaders resolve, log the fetch-path counters
+    // (wgpk_fetch_stats.js) next to the pack semaphore and the worker's ranged queues.
+    const logRangedFetchStats = (processor) => {
+      const statsMod = root && root.PlayGta6WgpkFetchStats;
+      if (!statsMod || typeof processor._logDiagnostic !== 'function') return;
+      const nowMs = statsMod.nowMs();
+      if (nowMs - (processor._rangedFetchStatsLogMs || 0) < 10000) return;
+      processor._rangedFetchStatsLogMs = nowMs;
+      let inFlight = 0;
+      let waiters = 0;
+      let active = 0;
+      let limit = 0;
+      let dedup = 0;
+      const packs = processor.wgslPackCache && processor.wgslPackCache._packs;
+      if (packs && typeof packs.values === 'function') {
+        for (const pack of packs.values()) {
+          if (!pack || pack.mode !== 'ranged') continue;
+          inFlight += pack._inFlightFetches ? pack._inFlightFetches.size : 0;
+          waiters += pack._rangeFetchWaiters ? pack._rangeFetchWaiters.length : 0;
+          active += pack._activeRangeFetches || 0;
+          limit = Math.max(limit, pack._maxConcurrentRangeFetches || 0);
+          dedup += pack._inFlightCoalesced || 0;
+        }
+      }
+      processor._logDiagnostic(
+        'info',
+        `[ranged_fetch] ${statsMod.formatFetchStatsLine(statsMod.summarizeFetchStats(statsMod.getSharedFetchStats()))} ` +
+          `inFlight=${inFlight} active=${active} limit=${limit} waiters=${waiters} dedup=${dedup} ` +
+          `rangedShaders=${processor._inFlightRangedShaders.size} pendingPipes=${processor._pendingRangedPipelines ? processor._pendingRangedPipelines.size : 0} ` +
+          `compileQueue=${(processor._rangedShaderCompileQueue || []).length} lazy=${processor._liveDeferredRangedShaderCount} ` +
+          `frame=${processor.frameCount}`
+      );
+      try {
+        logRangedStuckPipelines(processor, typeof processor._getNowMs === 'function' ? processor._getNowMs() : Date.now());
+      } catch (_) {
+        // Diagnostics must never interrupt shader resolution.
+      }
+    };
+
+    // #2419: pipelines waiting > 60 s on ranged shaders, grouped by the state of each stage
+    // (fetch in flight / fetched and queued for compile / module state), plus the pump flags.
+    const logRangedStuckPipelines = (processor, nowMs) => {
+      const pending = processor._pendingRangedPipelines;
+      if (!pending || pending.size === 0) return;
+      const queued = new Map();
+      const q = processor._rangedShaderCompileQueue || [];
+      for (let i = 0; i < q.length; i += 1) {
+        if (q[i] && q[i].shaderId !== undefined) queued.set(q[i].shaderId, q[i]);
+      }
+      const megaBytes = 256 * 1024;
+      const groups = new Map();
+      const samples = [];
+      let stuck = 0;
+      for (const rec of pending.values()) {
+        const since = rec && typeof rec.pendingSinceMs === 'number' ? rec.pendingSinceMs : nowMs;
+        if (!rec || nowMs - since < 60000) continue;
+        stuck += 1;
+        const parts = [];
+        for (let i = 0; i < rec.shaderIds.length; i += 1) {
+          const sid = rec.shaderIds[i];
+          const fl = processor._inFlightRangedShaders.get(sid);
+          const job = queued.get(sid);
+          const entry = processor.shaderModules.get(sid);
+          let s = fl ? (fl.fetchedAtMs > 0 ? 'fetched' : 'fetching') : 'noFetch';
+          if (job) s += job.byteLength >= megaBytes ? '+qMega' : job.isGraphics === false ? '+qCompute' : '+qGfx';
+          if (fl && !job && fl.fetchedAtMs > 0) s += '+notQueued';
+          s += entry ? (entry.module ? '+mod' : entry.lazyRanged ? '+lazy' : entry.pendingRanged ? '+pend' : '+noMod') : '+noEntry';
+          if (fl && processor._shaderModuleGenerations.get(sid) !== fl.gen) s += '+staleGen';
+          parts.push(s);
+        }
+        const key = `${rec.kind}:${parts.join('|')}`;
+        groups.set(key, (groups.get(key) || 0) + 1);
+        if (samples.length < 3) {
+          const ages = rec.shaderIds.map((sid) => {
+            const job = queued.get(sid);
+            const fl = processor._inFlightRangedShaders.get(sid);
+            return `${fl ? fl.hashHex : '?'}:${job ? Math.round((nowMs - job.enqueuedMs) / 1000) + 's/' + job.byteLength + 'B' : '-'}`;
+          });
+          samples.push(`${rec.id}@${Math.round((nowMs - since) / 1000)}s[${ages.join(',')}]`);
+        }
+      }
+      if (stuck === 0) return;
+      const apc = processor.asyncPipelineCache;
+      const top = Array.from(groups.entries()).sort((a, b) => b[1] - a[1]).slice(0, 6);
+      processor._logDiagnostic(
+        'info',
+        `[ranged_stuck] pipes>60s=${stuck} groups=${top.map(([k, n]) => `${n}x${k}`).join(' ; ')} ` +
+          `pump{yielding=${processor._rangedShaderCompileYielding === true} megaInFlight=${processor._rangedShaderMegaInFlight === true} ` +
+          `active=${processor._activeRangedShaderCompiles} timer=${processor._rangedShaderCompilePumpTimer !== null} ` +
+          `pipeYieldMs=${processor._rangedShaderPipelineYieldStartMs ? Math.round(nowMs - processor._rangedShaderPipelineYieldStartMs) : 0} ` +
+          `waitIdle=${processor._rangedShaderWaitingForPipelineIdle === true} atCap=${typeof processor._isAsyncPipelineCacheAtCapacity === 'function' && processor._isAsyncPipelineCacheAtCapacity()} ` +
+          `pipeCache=${apc ? `${apc._inFlight}/${apc._queue ? apc._queue.length : '?'}` : '-'}} samples=${samples.join(' ')}`
+      );
+    };
+
     TargetProto.scheduleRangedShaderResolve = function scheduleRangedShaderResolve(processor, id, stage, lookupHashHex, shaderGen, packCache, lookupKey) {
+      logRangedFetchStats(processor);
       const existing = processor._inFlightRangedShaders.get(id);
       if (
         existing &&
@@ -653,6 +756,7 @@
         deviceGeneration,
         packCache,
         promise: null,
+        fetchedAtMs: 0,
       };
       processor._inFlightRangedShaders.set(id, record);
       processor._rangedShaderFetches += 1;
@@ -732,6 +836,10 @@
         processor._shaderModuleGenerations.set(id, ++processor._nextShaderModuleGen);
         processor._invalidatePipelinesReferencingShader(id);
         processor._rangedShaderReady += 1;
+        const statsMod = root && root.PlayGta6WgpkFetchStats;
+        if (statsMod && record.fetchedAtMs > 0) {
+          statsMod.recordMs(statsMod.getSharedFetchStats().compileQueueWait, statsMod.nowMs() - record.fetchedAtMs);
+        }
         if (compiled && compiled.source === 'pack') {
           recordRangedPackHit();
         }
@@ -753,6 +861,9 @@
       const settledPromise = fetchPromise
         .then(
           (rawResult) => {
+            const statsMod = root && root.PlayGta6WgpkFetchStats;
+            record.fetchedAtMs = statsMod ? statsMod.nowMs() : 0;
+            logRangedFetchStats(processor);
             if (!isStillCurrent()) {
               cleanup();
               return null;
