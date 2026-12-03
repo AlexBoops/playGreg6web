@@ -373,6 +373,8 @@ export function bootstrapPlayGta6App(options = {}) {
       let bgTrace = null;
       // #2419: opt-in read-back / ring-drain stall trace (web/workers/readback_stall_trace.js).
       let rbTrace = null;
+      // #2419: ring drain slice in ms (web/workers/ring_drain_slicer.js); 0 turns slicing off.
+      let drainSliceMs = null;
       // Opt-in 3D-world frame visual probe (web/workers/frame_visual_probe.js): ?visualProbe=1 / ?visual_probe=1.
       let visualProbe = null;
       // #2419: opt-in synchronous build of pending compute pipelines instead of skipping dispatches.
@@ -395,6 +397,8 @@ export function bootstrapPlayGta6App(options = {}) {
           bgTrace = parseBooleanQueryFlag(v);
         } else if (lower === 'rbtrace') {
           rbTrace = parseBooleanQueryFlag(v);
+        } else if (lower === 'drainslicems' && /^\d{1,3}(\.\d+)?$/.test(v)) {
+          drainSliceMs = Number(v);
         } else if (lower === 'visualprobe' || lower === 'visual_probe') {
           visualProbe = parseBooleanQueryFlag(v);
         } else if (lower === 'computenoskip' || lower === 'compute_no_skip') {
@@ -403,9 +407,9 @@ export function bootstrapPlayGta6App(options = {}) {
           pipelineWarmUrl = v;
         }
       }
-      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl, lazyPso, gpuBreadcrumbs, bgTrace, rbTrace, visualProbe, computeNoSkip };
+      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl, lazyPso, gpuBreadcrumbs, bgTrace, rbTrace, drainSliceMs, visualProbe, computeNoSkip };
     } catch {
-      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null, bgTrace: null, rbTrace: null, visualProbe: null, computeNoSkip: null };
+      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null, bgTrace: null, rbTrace: null, drainSliceMs: null, visualProbe: null, computeNoSkip: null };
     }
   })();
   const splashOverlayOptions =
@@ -920,6 +924,9 @@ export function bootstrapPlayGta6App(options = {}) {
     }
     if (skipShaderQuery.rbTrace === true) {
       fields.rbTrace = true;
+    }
+    if (typeof skipShaderQuery.drainSliceMs === 'number') {
+      fields.drainSliceMs = skipShaderQuery.drainSliceMs;
     }
     if (skipShaderQuery.computeNoSkip === true) {
       fields.computeNoSkip = true;
