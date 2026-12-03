@@ -7906,8 +7906,7 @@ function createWgpuWorkerHandler(options = {}) {
           ? globalThis.PlayGta6RenderState
           : null;
       if (!renderStateApi && typeof importScripts === 'function') {
-        importScripts('./bind_group_v2_fastpath.js', './sample_type_hints.js');
-        importScripts('./render_state_packets.js');
+        importScripts('./bind_group_v2_fastpath.js', './sample_type_hints.js', './render_state_packets.js');
         renderStateApi =
           typeof globalThis !== 'undefined' && globalThis.PlayGta6RenderState
             ? globalThis.PlayGta6RenderState
@@ -8666,6 +8665,7 @@ function createWgpuWorkerHandler(options = {}) {
     bindProcessorValidationErrors(processor);
     bindProcessorPrewarmBridge(processor, initPayload);
     installPacketExtensions(processor);
+    resolveWgpuSiblingModule('PlayGta6GpuSubmitBreadcrumbs', './gpu_submit_breadcrumbs.js')?.installIfEnabled(device, processor, initPayload.gpuBreadcrumbs ?? options.gpuBreadcrumbs); // #2419 opt-in submit breadcrumbs
     if (attachedRing) {
       processor.attachRing(attachedRing);
     }
