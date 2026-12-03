@@ -3310,6 +3310,9 @@ std::string build_report() {
     // Counters.
     t_observer.flush_dispatches();
     o += "  \"counters\": {\"dispatches\": " + std::to_string(current_dispatches(b)) +
+         ", \"ic_misses\": " + std::to_string(indirect_call_ic_misses()) +
+         ", \"ic_entries\": " + std::to_string(indirect_call_ic_entries()) +
+         ", \"ic_capped_sites\": " + std::to_string(indirect_call_ic_capped_sites()) +
          ", \"import_calls\": " + std::to_string(b.import_calls.load()) + ", \"imports\": [";
     std::vector<std::pair<uint64_t, size_t>> called;
     for (size_t i = 0; i < b.imports.size(); ++i) {
@@ -4991,6 +4994,10 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (json_uint32(json, "wait_profile_ms", u32)) {
         config.wait_profile_ms = u32;
     }
+    const std::string_view ic = json_value(json, "indirect_call_cache");
+    if (ic == "true" || ic == "false") {
+        config.indirect_call_cache = ic == "true";
+    }
     const std::string_view verify = json_value(json, "verify_window_marks");
     if (verify == "true" || verify == "false") {
         config.verify_window_marks = verify == "true";
@@ -5383,6 +5390,7 @@ BootResult run_boot(const BootConfig& config) {
     b.recent_capacity = config.recent_import_count;
     b.max_frames = config.max_backtrace_frames;
     b.fault_record = config.fault_record;
+    set_indirect_call_ic_enabled(config.indirect_call_cache);
     b.watch.configure(config.watch_guest_va);
     b.watch_last_present.clear();
     b.watch_presents.store(0, std::memory_order_relaxed);
