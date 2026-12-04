@@ -26,6 +26,7 @@
 #include "gpu/d3d12_guest_objects.h"
 #include "gpu/d3d12_xs_exports.h"
 #include "guest/audio_probes.h"
+#include "guest/bink_rate.h"
 #include "guest/browser_parity_limit.h"
 #include "guest/browser_parity_peaks.h"
 #include "guest/budget_series.h"
@@ -715,6 +716,7 @@ struct BootState {
     bool bink_present = false;        // a loaded module named Bink2Scarlett.dll
     uint64_t bink_exports_lifted = 0; // registry exports that are guest (lifted) code
     uint64_t bink_exports_shim = 0;   // registry exports that are host shims (would shadow the DLL)
+    BinkRateLog bink_rate;            // #2419 bink_rate_log_ms: `[bink-rate]` lines from the Bink export calls
 
     // Hooks to restore.
     FaultHandler previous_fault_handler = nullptr;
@@ -1994,6 +1996,13 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
         const long bink_index = b.bink.hit(target, &first);
         if (first && bink_index >= 0) {
             bink_first_call(b, static_cast<size_t>(bink_index));
+        }
+        if (bink_index >= 0 && b.bink_rate.active()) {
+            b.bink_rate.hit(b.bink, static_cast<size_t>(bink_index), state->gpr[GuestReg::Rcx],
+                            [&b](uint64_t va, void* dst, size_t len) {
+                                return b.arena != nullptr && read_guest_bytes(*b.arena, va, dst, len);
+                            },
+                            elapsed_ms());
         }
     }
     if (b.guest_probes.active()) {
@@ -5045,6 +5054,9 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (json_uint32(json, "wait_profile_ms", u32)) {
         config.wait_profile_ms = u32;
     }
+    if (json_uint(json, "bink_rate_log_ms", n)) {
+        config.bink_rate_log_ms = n;
+    }
     if (json_uint(json, "xmem_ring_start_ms", n)) {
         config.xmem_ring_start_ms = n;
     }
@@ -5366,6 +5378,7 @@ void reset_boot() {
     b.bink_present = false;
     b.bink_exports_lifted = 0;
     b.bink_exports_shim = 0;
+    b.bink_rate.configure(0);
     b.audio_probes.clear();
     b.guest_probes.clear();
     b.sections.clear();
@@ -5457,6 +5470,7 @@ BootResult run_boot(const BootConfig& config) {
     BootState& b = boot();
     b.start = std::chrono::steady_clock::now();
     b.log_progress = config.log_progress;
+    b.bink_rate.configure(config.bink_rate_log_ms);
     b.survey = config.survey;
     b.survey_return = config.survey_return;
     b.max_dispatches = config.max_dispatches;
