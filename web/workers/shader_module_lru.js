@@ -75,6 +75,53 @@
     return DEFAULT_MAX_WGSL_BYTES;
   }
 
+  // Worker pack-module budget (#2419). After world load a Chrome run touches ~1.3k distinct pack
+  // modules (~70 KiB WGSL each on average). At 256 modules / 48 MiB the module count bound first
+  // (24 MiB resident) and ~360 evicted modules per run were re-created, each a synchronous WGSL parse
+  // on Chrome's GPU main thread; #3099 raised the count to 1024 so the byte budget binds. The byte
+  // budget sets both bounds here: 48 MiB (1024 modules) by default, 24 MiB when navigator.deviceMemory
+  // reports < 8 GiB (each live module keeps its parsed AST in the GPU process: one run at ~770 live
+  // modules used ~3.4 GB more GPU-process memory than at 256). `?shaderModuleMb=N` (8..1024) overrides;
+  // the module bound is then MODULES_PER_MIB per MiB, at least 1024.
+  const MIB = 1024 * 1024;
+  const WORKER_WGSL_BUDGET_MIB = 48;
+  const WORKER_WGSL_BUDGET_MIB_LOW_MEMORY = 24;
+  const MODULES_PER_MIB = 16;
+  const DEFAULT_WORKER_MAX_LIVE = 1024;
+
+  function resolveWorkerWgslBudgetMib(shaderModuleMb, deviceMemoryGb) {
+    const mb = typeof shaderModuleMb === 'string' ? Number(shaderModuleMb) : shaderModuleMb;
+    if (typeof mb === 'number' && Number.isFinite(mb) && mb > 0) {
+      return Math.min(1024, Math.max(8, Math.floor(mb)));
+    }
+    const mem =
+      deviceMemoryGb !== undefined
+        ? deviceMemoryGb
+        : typeof navigator !== 'undefined' && navigator
+          ? navigator.deviceMemory
+          : undefined;
+    return typeof mem === 'number' && mem > 0 && mem < 8 ? WORKER_WGSL_BUDGET_MIB_LOW_MEMORY : WORKER_WGSL_BUDGET_MIB;
+  }
+
+  /**
+   * Byte budget for the worker's pack-module LRU.
+   *
+   * @param {number | string | null | undefined} shaderModuleMb explicit MiB (`?shaderModuleMb=N`)
+   * @param {number} [deviceMemoryGb] defaults to navigator.deviceMemory (unknown counts as >= 8)
+   * @returns {number}
+   */
+  function resolveWorkerWgslBudgetBytes(shaderModuleMb, deviceMemoryGb) {
+    return resolveWorkerWgslBudgetMib(shaderModuleMb, deviceMemoryGb) * MIB;
+  }
+
+  /** Live-module bound that goes with the byte budget: MODULES_PER_MIB per MiB, at least 1024. */
+  function resolveWorkerMaxLiveModules(shaderModuleMb, deviceMemoryGb) {
+    return Math.max(
+      DEFAULT_WORKER_MAX_LIVE,
+      resolveWorkerWgslBudgetMib(shaderModuleMb, deviceMemoryGb) * MODULES_PER_MIB
+    );
+  }
+
   function resolveMaxLiveShaderModules(options) {
     if (options && typeof options === 'object') {
       if (options.disableShaderModuleLru === true) {
@@ -567,6 +614,9 @@
         maxWgslBytes: { value: this._maxBytes, enumerable: false, configurable: true },
         byteEvictions: { value: this._byteEvictions, enumerable: false, configurable: true },
       });
+      if (this._churn) {
+        stats.churn = this._churn.getStats(); // opt-in ?shaderChurn=1 (shader_module_churn.js)
+      }
       return stats;
     }
 
@@ -1215,6 +1265,8 @@
     ESTIMATED_SHADER_MODULE_AST_BYTES,
     resolveMaxLiveShaderModules,
     resolveMaxWgslBytes,
+    resolveWorkerWgslBudgetBytes,
+    resolveWorkerMaxLiveModules,
     ShaderModuleLru,
     createShaderModuleLru,
     isEvictablePackShaderEntry,
