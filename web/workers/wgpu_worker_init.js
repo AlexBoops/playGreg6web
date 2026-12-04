@@ -427,7 +427,7 @@
                   packName: effectivePackUrl,
                   streamThresholdBytes,
                   hasSubgroups: processorHasSubgroups,
-                  preferSubgroups,
+                  preferSubgroups, maxConcurrentRangeFetches: 5,
                 };
                 if (wgslSubgroupsPackUrl) {
                   loadOpts.subgroupsPackUrl = wgslSubgroupsPackUrl;
