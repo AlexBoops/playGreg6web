@@ -4083,7 +4083,10 @@ class RenderStatePackets {
     let effMipCount = desc.mipLevelCount !== undefined ? desc.mipLevelCount : undefined;
     let effBaseLayer = desc.baseArrayLayer !== undefined ? desc.baseArrayLayer : undefined;
     let effLayerCount = desc.arrayLayerCount !== undefined ? desc.arrayLayerCount : undefined;
-    let modified = false;
+    // Channel swizzle (texture-component-swizzle): feature-gated, never packed, requires TEXTURE_BINDING usage.
+    const rawSwizzle = typeof desc.swizzle === 'string' && desc.swizzle !== '' && desc.swizzle !== 'rgba' ? desc.swizzle : '';
+    const effSwizzle = rawSwizzle && deviceHasFeature(this.device || (this.processor && this.processor.device), 'texture-component-swizzle') ? rawSwizzle : '';
+    let modified = Boolean((desc.swizzle !== undefined && !effSwizzle) || (effSwizzle && desc.usage !== GPU_TEXTURE_USAGE_TEXTURE_BINDING));
 
     const actualTexFormat =
       (meta && typeof meta.format === 'string' ? meta.format : null) ||
@@ -4318,7 +4321,8 @@ class RenderStatePackets {
     const mCnt = effMipCount || 0;
     const bLay = effBaseLayer || 0;
     const lCnt = effLayerCount || 0;
-    const isDefaultKey = !effFormat && !effDim && !effAspect && !bMip && !mCnt && !bLay && !lCnt;
+    const isDefaultKey =
+      !effFormat && !effDim && !effAspect && !bMip && !mCnt && !bLay && !lCnt && !effSwizzle;
 
     let record = this._textureViewWeakCache.get(texture);
     if (isDefaultKey) {
@@ -4333,7 +4337,9 @@ class RenderStatePackets {
       let view;
       try {
         view = hasDesc
-          ? texture.createView(isMonomorphicTextureViewDesc(desc) ? EMPTY_TEXTURE_VIEW_DESC : desc)
+          ? texture.createView(
+              isMonomorphicTextureViewDesc(desc) || modified ? EMPTY_TEXTURE_VIEW_DESC : desc
+            )
           : texture.createView();
       } catch (err) {
         if (textureIdForError) {
@@ -4357,11 +4363,15 @@ class RenderStatePackets {
       return view;
     }
 
-    const packedKey = packTextureViewKeyFast
-      ? packTextureViewKeyFast(effFormat, effDim, effAspect, bMip, mCnt, bLay, lCnt)
-      : -1;
+    const packedKey =
+      packTextureViewKeyFast && !effSwizzle
+        ? packTextureViewKeyFast(effFormat, effDim, effAspect, bMip, mCnt, bLay, lCnt)
+        : -1;
     const fallbackKey =
-      packedKey < 0 ? `${effFormat}|${effDim}|${effAspect}|${bMip}|${mCnt}|${bLay}|${lCnt}` : '';
+      packedKey < 0
+        ? `${effFormat}|${effDim}|${effAspect}|${bMip}|${mCnt}|${bLay}|${lCnt}` +
+          (effSwizzle ? `|${effSwizzle}` : '')
+        : '';
     if (record) {
       let cached = null;
       if (lookupTextureViewRecordFast) {
@@ -4401,6 +4411,10 @@ class RenderStatePackets {
       if (effMipCount !== undefined) createDesc.mipLevelCount = effMipCount;
       if (effBaseLayer !== undefined) createDesc.baseArrayLayer = effBaseLayer;
       if (effLayerCount !== undefined) createDesc.arrayLayerCount = effLayerCount;
+      if (effSwizzle) {
+        createDesc.swizzle = effSwizzle;
+        createDesc.usage = GPU_TEXTURE_USAGE_TEXTURE_BINDING;
+      }
     }
 
     let textureView;
