@@ -1491,6 +1491,7 @@ private:
     uint64_t runtime_group3_tick_ = 0;
     ro_pack::MegaBufferPool ro_pack_pool_;
     ro_pack_reuse::Store ro_reuse_store_;  // under objects_mutex_
+    std::atomic<uint64_t> ro_reuse_present_{0};  // synced_present_count_ for the Store (no retire lock)
     std::unique_ptr<dyn_heap::DeviceState> dyn_heap_;  // created on the first dyn_heap dispatch or upload
     std::atomic<dyn_heap::DeviceState*> dyn_heap_ptr_{nullptr};  // dyn_heap_.get(), read without objects_mutex_
     std::unique_ptr<uav_clear::DeviceState> uav_clear_;  // GPU ClearUnorderedAccessView state (#2419)
@@ -1508,8 +1509,7 @@ private:
     // RT arena (created lazily by the first RT-class dispatch).
     std::unique_ptr<rt_arena::Arena> rt_arena_;
     uint32_t rt_buffers_[rt_arena::kArenaCount] = {};
-    uint32_t rt_dir_buffer_ = 0;
-    uint32_t rt_stats_buffer_ = 0;
+    uint32_t rt_dir_buffer_ = 0, rt_stats_buffer_ = 0;
     // Fault readback (rt_residency::FaultTracker): staging the consumer writes, its completion counter.
     rt_residency::FaultTracker rt_faults_;
     std::unique_ptr<uint32_t[]> rt_fault_words_;
