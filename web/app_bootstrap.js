@@ -955,21 +955,11 @@ export function bootstrapPlayGta6App(options = {}) {
     if (typeof skipShaderQuery.gpuBreadcrumbs === 'boolean' || typeof skipShaderQuery.gpuBreadcrumbs === 'number') {
       fields.gpuBreadcrumbs = skipShaderQuery.gpuBreadcrumbs;
     }
-    if (skipShaderQuery.bgTrace === true) {
-      fields.bgTrace = true;
-    }
-    if (skipShaderQuery.rbTrace === true) {
-      fields.rbTrace = true;
-    }
-    if (skipShaderQuery.bgFastPath === false) {
-      fields.bgFastPath = false;
-    }
-    if (typeof skipShaderQuery.drainSliceMs === 'number') {
-      fields.drainSliceMs = skipShaderQuery.drainSliceMs;
-    }
-    if (skipShaderQuery.computeNoSkip === true) {
-      fields.computeNoSkip = true;
-    }
+    if (skipShaderQuery.bgTrace === true) fields.bgTrace = true;
+    if (skipShaderQuery.rbTrace === true) fields.rbTrace = true;
+    if (skipShaderQuery.bgFastPath === false) fields.bgFastPath = false;
+    if (typeof skipShaderQuery.drainSliceMs === 'number') fields.drainSliceMs = skipShaderQuery.drainSliceMs;
+    if (skipShaderQuery.computeNoSkip === true) fields.computeNoSkip = true;
     if (typeof skipShaderQuery.submitCap === 'number') fields.submitCap = skipShaderQuery.submitCap;
     if (typeof skipShaderQuery.submitBatch === 'number') fields.submitBatch = skipShaderQuery.submitBatch;
     if (skipShaderQuery.shaderChurn === true) fields.shaderChurn = true;
