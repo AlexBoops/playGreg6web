@@ -1749,7 +1749,7 @@ function applySkipShadersToGpuInit(gpuInit, msg = {}) {
     if (typeof msg.gpuPassTime === 'number') Object.assign(gpuInit, { gpuPassTime: msg.gpuPassTime, enablePassTimer: false }); // #2419 opt-in (?gpuPassTime=N); keeps gpu_timer.js off
     if (typeof msg.frameGraphTrace === 'number' || msg.frameGraphTrace === true) gpuInit.frameGraphTrace = msg.frameGraphTrace; // #2419 opt-in (?frameGraphTrace=N)
     if (msg.shaderChurn === true) gpuInit.shaderChurn = true; // #2419 opt-in (?shaderChurn=1)
-    if (typeof msg.shaderModuleMb === 'number') gpuInit.shaderModuleMb = msg.shaderModuleMb; if (typeof msg.wgslPackMeta === 'string') gpuInit.wgslPackMeta = msg.wgslPackMeta; // #2419 (?shaderModuleMb=N, ?wgslPackMeta=0|1|verify)
+    if (typeof msg.shaderModuleMb === 'number') gpuInit.shaderModuleMb = msg.shaderModuleMb; if (typeof msg.wgslPackMeta === 'string') gpuInit.wgslPackMeta = msg.wgslPackMeta; if (typeof msg.remapCache === 'number') gpuInit.remapCache = msg.remapCache; // #2419 (?shaderModuleMb=N, ?wgslPackMeta=0|1|verify, ?remapCache=N)
     if (typeof msg.drainSliceMs === 'number') gpuInit.drainSliceMs = msg.drainSliceMs;
     if (msg.computeNoSkip === true) gpuInit.computeNoSkip = true; if (msg.presentPolicy && typeof msg.presentPolicy === 'object') gpuInit.presentPolicy = msg.presentPolicy; // #2419 opt-in (?computeNoSkip=1, ?presentPolicy=)
   }

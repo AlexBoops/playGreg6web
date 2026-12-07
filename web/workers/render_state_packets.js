@@ -981,10 +981,14 @@ class RenderStatePackets {
     // W363: O(affected) reverse indexes for bindGroupId / pipeline invalidation.
     this._remappedBgByBindGroupId = new Map();
     this._remappedBgByPipelineKey = new Map();
-    this.remappedBindGroupCacheLimit =
-      Number.isInteger(options.remappedBindGroupCacheLimit) && options.remappedBindGroupCacheLimit > 0
+    // #2419: options win, then the worker's opt-in `?remapCache=N` (processor._remapCacheLimit, kept
+    // across device recovery), then 4096.
+    const remapCacheLimit =
+      options.remappedBindGroupCacheLimit !== undefined
         ? options.remappedBindGroupCacheLimit
-        : REMAPPED_BIND_GROUP_CACHE_LIMIT;
+        : processor && processor._remapCacheLimit;
+    this.remappedBindGroupCacheLimit =
+      Number.isInteger(remapCacheLimit) && remapCacheLimit > 0 ? remapCacheLimit : REMAPPED_BIND_GROUP_CACHE_LIMIT;
     // W363: Per-frame pooled v2 pass command objects (released by WgpuCommandProcessor._clearPassCommands).
     this._vpCmdPool = [];
     this._vpCmdPoolUsed = 0;
