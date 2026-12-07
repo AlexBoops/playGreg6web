@@ -602,17 +602,15 @@ public:
 
     // ---- Registration (called by the d3d12_xs device) ----
     void register_texture(uint32_t resource_id, const TextureInfo& info);
-    // Buffer placed at [gpu_va, gpu_va + byte_size) for CBV / root descriptor address resolution.
-    // `allocated_size`: the WebGPU buffer's size when it is larger than the guest's `byte_size`
-    // (zero padding a binding may extend into, see buffer_allocated_size); 0 = byte_size.
+    // Buffer at [gpu_va, gpu_va + byte_size); `allocated_size` is padded WebGPU size (0 = byte_size).
     void register_buffer(uint32_t resource_id, uint64_t gpu_va, uint64_t byte_size, uint64_t allocated_size = 0);
     // Bytes the WebGPU buffer has (>= the guest size; 0 for an unknown buffer).
     uint64_t buffer_allocated_size(uint32_t resource_id) const;
     void unregister_resource(uint32_t resource_id);
-    // unregister_resource for many ids with ONE bind-group invalidation pass over every command list
-    // (each pass scans a list's whole bind-group cache; an LRU dropping textures one by one paid it
-    // per texture).
+    // unregister_resource for many ids with one bind-group invalidation pass over command lists.
     void unregister_resources(std::span<const uint32_t> resource_ids);
+    // CPU upload into buffer `resource_id` at `offset`: updates dyn_heap write log & arena mirror (off: 1 relaxed load).
+    void note_buffer_upload(uint32_t resource_id, uint64_t offset, const void* data, uint64_t bytes, CommandEncoder& encoder);
     // Shader identity (D3D12GraphicsPsoDesc::vs/ps/cs) -> CreateShaderModule id.
     void register_shader_module(uint64_t shader_identity, uint32_t module_id);
     // Layout for a shader combination: (vs, ps) for graphics, (cs, 0) for compute.
@@ -767,22 +765,21 @@ public:
         const StateBridgeDevice& device_;
         std::lock_guard<std::mutex> lock_;
     };
-    // Emits DestroyResource(resource_id) into `encoder`, or defers it until after Present if
-    // `resource_id` was referenced in the current frame. Returns true if deferred.
+    // Emits DestroyResource(resource_id) into `encoder`, or defers until after Present if used this frame.
     bool destroy_or_defer_resource(uint32_t resource_id, CommandEncoder& encoder);
     // Unconditionally queues `resource_id` for DestroyResource after Present (deduplicated).
     void defer_destroy_resource(uint32_t resource_id);
-    // Removes `resource_id` from the deferred queue (if pending) and emits DestroyResource into `encoder`.
-    // Safe only for bind group ids (GPUBindGroup has no WebGPU destroy() that invalidates a submit).
+    // Queues runtime-owned `resource_id` for DestroyResource once no unexecuted list records it (waits
+    // >=1 flush, capped at kUnrecordedDestroyMaxFlushes flushes; checked on every deferred-destroy flush).
+    void defer_destroy_unrecorded(uint32_t resource_id);
+    static constexpr uint64_t kUnrecordedDestroyMaxFlushes = 1200;
+    // Removes pending `resource_id` from deferred queue and emits DestroyResource (bind groups only).
     bool take_deferred_destroy(uint32_t resource_id, CommandEncoder& encoder);
-    // Emits DestroyResource for every deferred resource and starts a new frame usage window.
-    // Call strictly AFTER Present (or at the start of the next frame after Present).
+    // Emits DestroyResource for every deferred resource and starts a new frame window (call after Present).
     size_t flush_deferred_destroys(CommandEncoder& encoder);
-    // Emits Present into `encoder`, then immediately flushes all deferred DestroyResource packets
-    // after Present so no resource used by the frame is destroyed before queue.submit().
+    // Emits Present into `encoder`, then immediately flushes all deferred DestroyResource packets.
     void present(CommandEncoder& encoder);
-    // Syncs with a host Present counter (e.g. Device::stats().presents). When `present_count`
-    // has advanced past the last seen count, flushes deferred destroys into `encoder` and returns true.
+    // Flushes deferred destroys when host `present_count` advances past the last seen count.
     bool advance_present_frame(uint64_t present_count, CommandEncoder& encoder);
     size_t deferred_destroy_count() const;
     // Cached dummy color attachments for D3D12 UAV-only draws (0 RTV, 0 DSV).
@@ -1278,6 +1275,7 @@ private:
                                        const st_spill::Slice* st_slice, CommandEncoder& encoder,
                                        const dyn_heap::Bindings* dyn = nullptr, bool include_mesh_output = false);
     dyn_heap::DeviceState& dyn_heap_state();
+    void retire_dyn_heap_buffer(uint32_t buffer_id);  // drops group-3 BGs over buffer and defers destroy until unrecorded
     using SharedRoPackPlan = std::shared_ptr<const d3d::BindGroupPlan>;
     SharedRoPackPlan build_ro_pack_plan(const d3d::RootSignature& root_signature,
                                         const PipelineLayoutRecord* layout,
@@ -1491,7 +1489,8 @@ private:
     std::deque<std::pair<uint64_t, RuntimeGroup3BindGroupKey>> runtime_group3_lru_;
     uint64_t runtime_group3_tick_ = 0;
     ro_pack::MegaBufferPool ro_pack_pool_;
-    std::unique_ptr<dyn_heap::DeviceState> dyn_heap_;  // created on the first dyn_heap dispatch
+    std::unique_ptr<dyn_heap::DeviceState> dyn_heap_;  // created on the first dyn_heap dispatch or upload
+    std::atomic<dyn_heap::DeviceState*> dyn_heap_ptr_{nullptr};  // dyn_heap_.get(), read without objects_mutex_
     std::unique_ptr<uav_clear::DeviceState> uav_clear_;  // GPU ClearUnorderedAccessView state (#2419)
     StSpillPipeline st_spill_clear_{};
     std::unordered_map<uint32_t, BoundedGroupEntry, SplitMix32Hash> st_spill_clear_groups_;
@@ -1557,6 +1556,8 @@ private:
     uint64_t resource_use_tick_ = 0;
     std::vector<uint32_t> deferred_destroys_;
     std::unordered_set<uint32_t> deferred_destroy_set_;
+    std::vector<std::pair<uint32_t, uint64_t>> unrecorded_destroys_;  // {id, deferred_flushes_ when queued}
+    uint64_t deferred_flushes_ = 0;
     uint64_t synced_present_count_ = 0;
     mutable prune::DevicePruneState prune_state_;
 
