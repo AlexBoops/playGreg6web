@@ -4,9 +4,12 @@
 //
 // One "present" mirrors the in-game packet mix (~72k packets): 5.6k DispatchCompute, 35.6k
 // SetBindGroup2, 13k WriteBuffer, 10k SetComputePipeline, 5.6k CopyBuffer, and a render pass with
-// 2k draws. Prints the median ms per present and µs per packet as JSON.
+// 2k draws. Prints the median ms per present and µs per packet as JSON, plus the layout:'auto'
+// remap misses per present (worker createBindGroup calls at the auto_remap_* sites; explicit layouts
+// should show 0, `--auto-layout` shows the cost of folding dynamic offsets into the remap key).
 //
 //   node tools/bench_worker_packet_decode.mjs [--presents N] [--warmup N] [--scale F] [--auto-layout]
+//     [--remap-cache N]   (layout:'auto' remap cache size, as `?remapCache=N`; default 4096)
 //   node --cpu-prof --cpu-prof-dir <dir> tools/bench_worker_packet_decode.mjs
 import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
@@ -21,6 +24,7 @@ try {
 } catch {
   // Optional until CopyBuffer (opcode 57) lands on main.
 }
+const bgCounters = require('../web/workers/bind_group_create_counters.js');
 
 function argValue(name, fallback) {
   const i = process.argv.indexOf(name);
@@ -30,6 +34,7 @@ const PRESENTS = argValue('--presents', 8);
 const WARMUP = argValue('--warmup', 3);
 const SCALE = argValue('--scale', 1);
 const AUTO_LAYOUT = process.argv.includes('--auto-layout');
+const REMAP_CACHE = argValue('--remap-cache', 0);
 
 // --- packet writer -----------------------------------------------------------------------------
 class PacketWriter {
@@ -301,7 +306,7 @@ const proc = new WgpuCommandProcessor(device, ctx, {
   enableAsyncPipelines: false,
   logger: null,
 });
-installRenderStatePackets(proc);
+installRenderStatePackets(proc, REMAP_CACHE > 0 ? { remappedBindGroupCacheLimit: REMAP_CACHE } : {});
 const setup = setupPackets();
 proc.executeCommandBuffer(setup);
 
@@ -309,6 +314,25 @@ const frame = framePackets();
 const ringBytes = 1 << 25;
 const ring = new GpuRingBuffer(new SharedArrayBuffer(ringBytes + 64), { initialize: true });
 proc.attachRing(ring);
+
+// Remap misses: every createBindGroup the worker makes on a layout:'auto' remap path (a hit makes none).
+function isRemapSite(name) {
+  return name.startsWith('auto_remap_');
+}
+// The worker resets the per-window counts itself at each present, so diff the running totals.
+const remapMisses = { total: 0, dynamic: 0, sites: {} };
+let lastSiteTotals = {};
+function takeRemapMisses(record) {
+  const { sites } = bgCounters.getForDevice(device).snapshotTotals();
+  for (const [name, n] of Object.entries(sites)) {
+    const delta = n - (lastSiteTotals[name] || 0);
+    if (!record || !isRemapSite(name) || delta === 0) continue;
+    remapMisses.total += delta;
+    if (name.endsWith('_dyn')) remapMisses.dynamic += delta;
+    remapMisses.sites[name] = (remapMisses.sites[name] || 0) + delta;
+  }
+  lastSiteTotals = sites;
+}
 
 const DRAIN_OPTS = { reuseResult: true };
 function runPresent() {
@@ -322,9 +346,12 @@ function runPresent() {
   return ms;
 }
 
+takeRemapMisses(false);
 for (let i = 0; i < WARMUP; i += 1) runPresent();
+takeRemapMisses(false);
 const samples = [];
 for (let i = 0; i < PRESENTS; i += 1) samples.push(runPresent());
+takeRemapMisses(true);
 samples.sort((a, b) => a - b);
 const median = samples[samples.length >> 1];
 const ext = proc.extension;
@@ -339,5 +366,12 @@ const report = {
   v2Errors: ext && ext.stats ? ext.stats.errors : null,
   lastV2Error: ext ? ext.lastError || null : null,
   gpuCallsPerPresent: Object.fromEntries(Object.entries(gpuCalls).map(([k, v]) => [k, Math.round(v / (WARMUP + PRESENTS))])),
+  // Measured presents only (warm-up excluded), so a cache that fills during warm-up shows as 0.
+  remapCacheLimit: ext ? ext.remappedBindGroupCacheLimit : null,
+  remapMissesPerPresent: {
+    total: Math.round(remapMisses.total / PRESENTS),
+    dynamic: Math.round(remapMisses.dynamic / PRESENTS),
+    sites: Object.fromEntries(Object.entries(remapMisses.sites).map(([k, v]) => [k, Math.round(v / PRESENTS)])),
+  },
 };
 console.log(JSON.stringify(report, null, 2));
