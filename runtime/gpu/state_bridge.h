@@ -1188,8 +1188,7 @@ private:
     // Emits the layout's creation packets the first time any list needs them.
     void ensure_layout_emitted(PipelineLayoutRecord* layout, CommandEncoder& encoder);
     void ensure_layout_emitted_impl(PipelineLayoutRecord* layout, CommandEncoder& encoder, bool by_prewarm);
-    // Interns `desc` (sorts its bindings) into group / pipeline layout records; objects_mutex_ held.
-    // Null when the layout is refused.
+    // Interns `desc` (sorts its bindings) into group / pipeline layout records; objects_mutex_ held. Null when refused.
     PipelineLayoutRecord* intern_pipeline_layout_locked(PipelineLayoutDesc& desc);
     // Title-side hand-off with the prewarm thread: waits for a build in progress (no-op without a prewarm warm list).
     void prewarm_barrier();
@@ -1994,8 +1993,7 @@ private:
     std::vector<uint32_t> ro_pack_pin_scratch_;
     CopyParamsCache copy_params_;  // copy dispatch params already in the ring this recording (#2419)
     ro_pack_reuse::Segments ro_pack_segments_;  // cached ro_pack sets' copies in encoder_ (ro_pack_reuse.h)
-    // Dynamic descriptor heap view (dyn_heap_bridge.h): bindings and arena refreshes of a dyn_heap
-    // dispatch, and this list's serial (taken on its first such dispatch after Reset).
+    // Dynamic descriptor heap view (dyn_heap_bridge.h): bindings, arena refreshes, and list serial.
     bool prepare_dyn_heap(dyn_heap::Bindings* out);
     void note_dyn_heap_writes();
     bool emit_home_copies(bool in);  // #2419: sync relocation homes before/after compute/graphics passes

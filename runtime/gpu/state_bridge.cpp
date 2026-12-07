@@ -8206,6 +8206,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     }
     if (cached) {
         copy_params_.clear();  // params slots written in a segment are not reused outside it, nor before
+        ring_coalescer_.flush(encoder_);  // never flush an earlier root-constant write inside a skippable segment
         encoder_.break_merge();
     }
     const size_t segment_begin = encoder_.size();
