@@ -93,6 +93,7 @@
 #include "gpu/pso_cache.h"
 #include "gpu/ring_byte_stats.h"
 #include "gpu/ring_packet_stats.h"
+#include "gpu/ro_pack_reuse.h"
 #include "gpu/shader_pack_index.h"
 #include "gpu/texture_dirty_slots.h"
 #include "gpu/texture_slot_hashes.h"
@@ -1240,16 +1241,13 @@ public:
     // Writes `bytes` to the sink as one submission (thread-safe, serialized).
     void submit(const uint8_t* data, size_t size);
     void submit(const CommandEncoder& encoder) { submit(encoder.data(), encoder.size()); }
-    // Several byte ranges as one submission (no other submission in between). `ring_laps` (empty, or
-    // one per part) holds the root-constant ring laps each part writes: the executor's span is split
-    // (kGpuOpcodeSubmitSplit) before a part whose laps differ from the span's (gpu/ring_span_guard.h).
+    // Several byte ranges as one submission (`ring_laps` splits executor spans via gpu/ring_span_guard.h;
+    // `segments` lists cached ro_pack copies the submit may leave out).
     void submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts,
-                      std::span<const RingLapRange> ring_laps = {});
+                      std::span<const RingLapRange> ring_laps = {}, ro_pack_reuse::SegmentView segments = {});
     RingSpanStats ring_span_stats() const;
-    // Queues `encoder`'s packets for the start of the next submission (submit_parts / present) instead of
-    // writing them now: never blocks on the sink (the live pump's backpressure), so it may be called
-    // with a device lock held. Every submission that can reference what the packets create or write
-    // (a command list binding a new storage home) is emitted after them.
+    // Queues `encoder`'s packets for the start of the next submission (never blocks on the sink; safe
+    // under device locks). Every submission that can reference them is emitted after them.
     void submit_with_next(const CommandEncoder& encoder);
     // presents_ without stats()'s bounded wait for the submit lock (hot paths).
     uint64_t presents() const { return presents_.load(std::memory_order_relaxed); }
@@ -1407,6 +1405,7 @@ private:
     ring_bytes::WindowReporter ring_bytes_window_;  // under submit_mutex_
     ring_packets::StreamStats ring_packets_;          // under submit_mutex_
     ring_packets::WindowReporter ring_packets_window_;  // under submit_mutex_
+    ro_pack_reuse::SubmitState ro_reuse_;              // under submit_mutex_
     // submit_with_next: packets for the start of the next submission. A leaf lock (taken under
     // submit_mutex_ or a device lock, never the other way round).
     std::mutex next_submission_mutex_;

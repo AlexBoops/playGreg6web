@@ -503,6 +503,7 @@ BOOT_OPTIONS_BOOL_KEYS: frozenset[str] = frozenset(
         "bind_group_trace",
         "dynamic_descriptors",
         "ro_pack_uncapped",
+        "ro_pack_reuse",
     }
 )
 BOOT_OPTIONS_STR_KEYS: frozenset[str] = frozenset(
@@ -1064,7 +1065,6 @@ class ProcessTreeGuard:
                 pass
             self._job = None
         ProcessTreeGuard._live.discard(self)
-
 
 atexit.register(ProcessTreeGuard.kill_live)
 
