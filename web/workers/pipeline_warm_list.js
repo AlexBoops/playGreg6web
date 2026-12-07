@@ -16,7 +16,8 @@
 // Kinds: 0 render pipeline, 1 compute pipeline (detail: canonical descriptor JSON), 2 shader module (detail:
 // WGSL), 3 bind group layout, 4 pipeline layout (detail: canonical descriptor JSON). key0 is the content
 // hash; `age` counts the runs an entry went unused. The list holds WGSL from the local shader pack: it stays
-// in OPFS or local run directories and is never committed.
+// in OPFS or local run directories and is never committed. A first launch has no profile list: a list shipped
+// next to the shader pack (<pack>.prewarm.pg6w, tools/pack_prewarm_list.py) tops up a missing or smaller one.
 //
 // UMD: classic workers (importScripts -> globalThis.PlayGta6PipelineWarmList) and Node CommonJS.
 (function initPlayGta6PipelineWarmList(root) {
@@ -510,8 +511,8 @@
      * @param {object} [options]
      *   enabled, maxPipelines, maxModuleBytes, maxInFlight (<= 4), maxAge, startDelayMs, pollMs, quietMs,
      *   saveIntervalMs, maxSaveDeferMs, logIntervalMs, storeKey, store ({load, save}), url (list to fetch when the store
-     *   has none), exportUrl (POST target for each save), fetch, isTitleBusy(), now(), logger,
-     *   setTimeout / clearTimeout, compress (gzip saved lists, default true).
+     *   has none), packUrl (pack-shipped list, used when it has more pipelines), exportUrl (POST target for each save),
+     *   fetch, isTitleBusy(), now(), logger, setTimeout / clearTimeout, compress (gzip saved lists, default true).
      */
     constructor(options = {}) {
       const o = options && typeof options === 'object' ? options : {};
@@ -532,6 +533,7 @@
       this._storeKey = sanitizeStoreKey(o.storeKey);
       this._store = o.store !== undefined ? o.store : createOpfsStore();
       this._url = typeof o.url === 'string' && o.url ? o.url : null;
+      this._packUrl = typeof o.packUrl === 'string' && o.packUrl ? o.packUrl : null;
       this._exportUrl = typeof o.exportUrl === 'string' && o.exportUrl ? o.exportUrl : null;
       this._fetch =
         typeof o.fetch === 'function' ? o.fetch : typeof fetch === 'function' ? (url, init) => fetch(url, init) : null;
@@ -639,30 +641,12 @@
       this._destroyed = false;
 
       this.stats = {
-        recorded: 0,
-        unrecordedAuto: 0,
-        unrecordedOther: 0,
-        unrecordedReason: null,
-        overBudget: 0,
-        loaded: 0,
-        loadedFrom: null,
-        loadError: null,
-        prewarmStarted: 0,
-        prewarmed: 0,
-        prewarmFailed: 0,
-        hits: 0,
-        titleFirst: 0,
-        raced: 0,
-        titleCreates: 0,
-        titleCreatesDuringPrewarm: 0,
-        pausedMs: 0,
-        firstPrewarmMs: null,
-        lastPrewarmMs: null,
-        saves: 0,
-        savedEntries: 0,
-        savedBytes: 0,
-        saveError: null,
-        deviceAttaches: 0,
+        recorded: 0, unrecordedAuto: 0, unrecordedOther: 0, unrecordedReason: null, overBudget: 0,
+        loaded: 0, loadedFrom: null, packLoaded: 0, loadError: null,
+        prewarmStarted: 0, prewarmed: 0, prewarmFailed: 0,
+        hits: 0, titleFirst: 0, raced: 0, titleCreates: 0, titleCreatesDuringPrewarm: 0, pausedMs: 0,
+        firstPrewarmMs: null, lastPrewarmMs: null,
+        saves: 0, savedEntries: 0, savedBytes: 0, saveError: null, deviceAttaches: 0,
       };
     }
 
@@ -1178,24 +1162,26 @@
       return this._getMapJson(this._bgls, key);
     }
 
+    async _fetchList(url) {
+      const res = this._fetch ? await this._fetch(url, { cache: 'no-store' }) : null;
+      return res && res.ok ? new Uint8Array(await res.arrayBuffer()) : null;
+    }
+
     async _load() {
-      let bytes = null;
       try {
-        if (this._store) {
-          bytes = await this._store.load(this._storeKey);
-          if (bytes) this.stats.loadedFrom = 'store';
+        let bytes = this._store ? await this._store.load(this._storeKey) : null;
+        if (bytes) this.stats.loadedFrom = 'store';
+        else if (this._url && (bytes = await this._fetchList(this._url))) this.stats.loadedFrom = 'url';
+        const n = bytes && bytes.byteLength > 0 ? this.loadWarmList(await maybeGunzip(bytes)) : 0;
+        // Pack-shipped list: queued after the profile's (known keys skipped), same throttle and title-busy gate.
+        const pack = this._packUrl ? await this._fetchList(this._packUrl).catch(() => null) : null;
+        const parsed = pack && pack.byteLength > 0 ? decodeWarmList(await maybeGunzip(pack)) : null;
+        if (parsed && !parsed.ok) this.stats.loadError = `pack: ${parsed.error}`;
+        else if (parsed && parsed.entries.filter((e) => e.kind <= KIND_COMPUTE).length > n) {
+          this.stats.packLoaded = this._queueEntries(parsed.entries);
+          this.stats.loadedFrom = this.stats.loadedFrom ? `${this.stats.loadedFrom}+pack` : 'pack';
         }
-        if (!bytes && this._url && this._fetch) {
-          const res = await this._fetch(this._url, { cache: 'no-store' });
-          if (res && res.ok) {
-            bytes = new Uint8Array(await res.arrayBuffer());
-            this.stats.loadedFrom = 'url';
-          }
-        }
-        if (bytes && bytes.byteLength > 0) {
-          const n = this.loadWarmList(await maybeGunzip(bytes));
-          this._log(`loaded ${n} pipelines from ${this.stats.loadedFrom}`);
-        }
+        if (this.stats.loadedFrom) this._log(`loaded ${this.stats.loaded} pipelines from ${this.stats.loadedFrom}`);
       } catch (err) {
         this.stats.loadError = String(err && err.message ? err.message : err).slice(0, 160);
       }
@@ -1206,12 +1192,14 @@
     /** Queue the pipelines of a decoded list (bytes). Returns how many were queued. */
     loadWarmList(bytes) {
       const parsed = decodeWarmList(bytes);
-      if (!parsed.ok) {
-        this.stats.loadError = parsed.error;
-        return 0;
-      }
+      if (parsed.ok) return this._queueEntries(parsed.entries);
+      this.stats.loadError = parsed.error;
+      return 0;
+    }
+
+    _queueEntries(entries) {
+      if (this._pipelines.size >= this._maxPipelines) return 0;
       let queued = 0;
-      const entries = parsed.entries;
       for (let i = 0; i < entries.length; i += 1) {
         const e = entries[i];
         if (e.kind === KIND_MODULE) {
@@ -1225,19 +1213,11 @@
           this._layouts.set(e.key, e.detail);
         }
       }
-      for (let i = 0; i < entries.length && queued < this._maxPipelines; i += 1) {
+      for (let i = 0; i < entries.length && this._pipelines.size < this._maxPipelines; i += 1) {
         const e = entries[i];
-        if (e.kind !== KIND_RENDER && e.kind !== KIND_COMPUTE) continue;
-        const existing = this._pipelines.get(e.key);
-        if (existing) continue;
+        if ((e.kind !== KIND_RENDER && e.kind !== KIND_COMPUTE) || this._pipelines.has(e.key)) continue;
         this._pipelines.set(e.key, {
-          kind: e.kind,
-          json: e.detail,
-          snapshot: null,
-          age: e.age,
-          loaded: true,
-          titleSeen: false,
-          state: 'queued',
+          kind: e.kind, json: e.detail, snapshot: null, age: e.age, loaded: true, titleSeen: false, state: 'queued',
         });
         this._queue.push(e.key);
         queued += 1;
@@ -1435,6 +1415,11 @@
     }
   }
 
+  // <pack>.prewarm.pg6w next to the shader pack (query / fragment dropped); null without a pack URL.
+  function packPrewarmUrl(url) {
+    return typeof url === 'string' && url.trim() ? `${url.trim().replace(/[?#].*$/, '')}.prewarm.pg6w` : null;
+  }
+
   // wgpu_worker.js glue (#2419): one warm list per worker, attached to the first device and
   // re-instrumented on every recovered one; `pipelineWarm: false` (option or init payload) opts out.
   function createWorkerAttacher(options, getProcessor) {
@@ -1448,6 +1433,7 @@
         if ((options && options.pipelineWarm === false) || initPayload.pipelineWarm === false) return;
         warm = new PipelineWarmList({
           url: typeof initPayload.pipelineWarmUrl === 'string' ? initPayload.pipelineWarmUrl : null,
+          packUrl: initPayload.pipelineWarmPack === false ? null : packPrewarmUrl(initPayload.shaderPackUrl),
           exportUrl: initPayload.pipelineWarmExport === true ? '/__pg6_dump/pipeline-warm.pg6w' : null,
           isTitleBusy: () => {
             const processor = getProcessor();
@@ -1470,21 +1456,9 @@
   }
 
   const api = {
-    WARM_VERSION,
-    KIND_RENDER,
-    KIND_COMPUTE,
-    KIND_MODULE,
-    KIND_BGL,
-    KIND_LAYOUT,
-    DEFAULTS,
-    hashString,
-    hashDescriptor,
-    canonicalJson,
-    encodeWarmList,
-    encodeWarmListAsync,
-    decodeWarmList,
-    PipelineWarmList,
-    createWorkerAttacher,
+    WARM_VERSION, KIND_RENDER, KIND_COMPUTE, KIND_MODULE, KIND_BGL, KIND_LAYOUT, DEFAULTS,
+    hashString, hashDescriptor, canonicalJson, encodeWarmList, encodeWarmListAsync, decodeWarmList,
+    PipelineWarmList, packPrewarmUrl, createWorkerAttacher,
   };
 
   if (typeof module !== 'undefined' && module.exports) {
