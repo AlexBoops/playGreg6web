@@ -1066,7 +1066,6 @@ class ProcessTreeGuard:
             self._job = None
         ProcessTreeGuard._live.discard(self)
 
-
 atexit.register(ProcessTreeGuard.kill_live)
 
 
