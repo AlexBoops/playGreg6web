@@ -3158,6 +3158,7 @@ pub(super) fn plan_program(
         })
         .collect();
     let tex_slots: Vec<ResourceKey> = tex_dims.keys().copied().collect();
+    let tex_swizzles = super::srv_swizzle::resolve_tex_swizzles(&tex_slots, &options.srv_swizzles);
     let samp_slots: Vec<ResourceKey> = samp_rsrc_set.into_iter().collect();
     let storage_buf_slots: Vec<StorageBufSlotPlan> = storage_buf_usage
         .into_iter()
@@ -3292,6 +3293,7 @@ pub(super) fn plan_program(
         tex_is_depth,
         tex_compare_split,
         tex_int_types,
+        tex_swizzles,
         samp_is_comparison,
         samp_compare_split,
         storage_tex_dims,
