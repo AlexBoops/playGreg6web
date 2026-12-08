@@ -131,13 +131,13 @@ function makeWorld(lazyOn) {
 const WRITE_PASS = ['beginW', 'end'];
 const READ_PASS = ['begin', 'read', 'end'];
 
-test('resolveTwinLazy: on only for an explicit 1 / true / on', () => {
-  for (const v of [true, 1, '1', 'true', 'on']) assert.equal(resolveTwinLazy(v), true, String(v));
-  for (const v of [undefined, null, false, 0, '0', '', 'yes']) assert.equal(resolveTwinLazy(v), false, String(v));
+test('resolveTwinLazy: on by default, off only for an explicit 0 / false / off', () => {
+  for (const v of [undefined, null, true, 1, '1', 'true', 'on']) assert.equal(resolveTwinLazy(v), true, String(v));
+  for (const v of [false, 0, '0', 'false', 'off']) assert.equal(resolveTwinLazy(v), false, String(v));
   const processor = { _textureTwins: new TextureTwinManager(makeDevice()) };
-  assert.equal(installIfEnabled(processor, undefined), null);
+  assert.equal(installIfEnabled(processor, '0'), null);
   assert.equal(processor._twinLazyRefresh, undefined);
-  assert.ok(installIfEnabled(processor, '1'));
+  assert.ok(installIfEnabled(processor, undefined));
   assert.equal(installIfEnabled(processor, '1'), null, 'installs once');
   assert.ok(processor._textureTwins.getStats().lazy, 'stats carry the lazy counters');
 });
@@ -312,6 +312,119 @@ for (const kind of ['render', 'compute']) {
     assert.equal(log.length, 3);
   });
 }
+
+// ---- render-pass usage scope: no texture both sampled and written as storage (Dawn rule) ----
+
+/**
+ * Debug assertion: WebGPU puts every bind group set on a render pass into one usage scope, used or
+ * not. Each pass records the textures its groups sample / write; `end()` logs a texture with both.
+ */
+function makeScopedEncoder(log, conflicts) {
+  const pass = (kind) => {
+    const scope = new Map(); // texture -> Set('sampled' | 'storage')
+    const p = {
+      kind,
+      copy: false,
+      groups: [],
+      setPipeline() { p.copy = true; }, // twin copies; guest pipelines go through processor._passSetPipeline
+      setBindGroup(g, bg) {
+        p.groups.push(g);
+        for (const [tex, use] of (bg && bg.uses) || []) {
+          if (!scope.has(tex)) scope.set(tex, new Set());
+          scope.get(tex).add(use);
+        }
+      },
+      end() {
+        if (kind !== 'render') return;
+        for (const [tex, uses] of scope) if (uses.has('sampled') && uses.has('storage')) conflicts.push({ pass: log.indexOf(p), tex: tex.label });
+      },
+    };
+    log.push(p);
+    return p;
+  };
+  return { beginRenderPass: () => pass('render'), beginComputePass: () => pass('compute') };
+}
+
+/** A draw samples a stale twin and texture X (group 0) and writes X as storage (group 1). */
+function makeAliasDrawProcessor({ withAlias }) {
+  const device = makeDevice();
+  const twins = new TextureTwinManager(device);
+  const log = [];
+  const conflicts = [];
+  const encoder = makeScopedEncoder(log, conflicts);
+  const texX = { label: 'X' };
+  const scratch = { label: 'X-scratch' };
+  const resolved = [];
+  const processor = {
+    _textureTwins: twins,
+    _getRenderStateExtension: () => null,
+    _resetActivePassState() {},
+    _recordOpValidationError(_op, err) { throw err; },
+    _passSetPipeline() {},
+    _passSetBindGroup: (pass, g, bg) => pass.setBindGroup(g, bg),
+    // Like PassAliasResolver: group 0 samples a scratch copy of X instead of X.
+    _passAliasResolver: {
+      resolvePassAliases() {
+        resolved.push(log.length);
+        return { remappedBindGroups: [{ uses: [[scratch, 'sampled']] }, null, null, null] };
+      },
+    },
+  };
+  const lazy = installIfEnabled(processor, true);
+  const depth = device.createTexture({ format: 'depth32float', size: { width: 8, height: 8 }, usage: 0x04 | 0x10 });
+  const view = twins.getOrCreateTwinView(SRC, depth, null, {}, 'float');
+  twins.refreshPendingTwins(encoder);
+  const twinEntry = { binding: 0, isTwinView: true, boundResource: view, resource: view };
+  const g0 = withAlias
+    ? { entries: [twinEntry, { binding: 1, isSampledTexture: true, isWritableTexture: false, texture: texX }] }
+    : { entries: [twinEntry] };
+  const g1 = { entries: [{ binding: 0, isWritableTexture: true, texture: withAlias ? texX : scratch }] };
+  const ps = {
+    encoder,
+    activePass: encoder.beginRenderPass(),
+    activePassKind: 'render',
+    activeRenderPassDesc: { colorAttachments: [{ view: {}, loadOp: 'load', storeOp: 'store' }] },
+    activeRenderPassAttachments: [],
+    bindGroupStateGen: 1,
+    aliasResolvedGen: -1,
+    activeGroupBindGroups: [{ uses: withAlias ? [[texX, 'sampled']] : [] }, { uses: [[withAlias ? texX : scratch, 'storage']] }, null, null],
+    activeGroupDescs: [g0, g1, null, null],
+    activeGroupDynamicOffsets: [null, null, null, null],
+  };
+  processor._presentState = ps;
+  return { processor, ps, log, conflicts, lazy, resolved };
+}
+
+test('render: lazy twin refresh resolves sampled + storage alias before setting any group (no scope conflict)', () => {
+  const target = makeReopenTarget();
+  const { processor, ps, log, conflicts, lazy, resolved } = makeAliasDrawProcessor({ withAlias: true });
+  const pass = target._prepareRenderDrawPassSyncAndAliases(processor);
+  target._flushDeferredRenderBindGroups(processor, pass, null);
+  ps.activePass.end();
+  assert.equal(lazy.getStats().readSplits, 1);
+  assert.equal(resolved.length, 1, 'alias resolution runs as part of the combined reopen');
+  // No intermediate render pass binds raw X sampled (group 0) + X storage (group 1) together;
+  // before #2419 / #3336, Dawn invalidated the command buffer at that intermediate pass end.
+  const reopened = log.slice(1, -1).filter((p) => !p.copy && p.groups.length > 0);
+  assert.deepEqual(reopened, []);
+  assert.deepEqual(conflicts, []);
+  assert.deepEqual(log.at(-1).groups, [0, 1]);
+});
+
+test('render: without an alias the lazy reopen binds the active groups once and draw flush is a no-op', () => {
+  const target = makeReopenTarget();
+  const { processor, ps, log, conflicts, resolved } = makeAliasDrawProcessor({ withAlias: false });
+  const pass = target._prepareRenderDrawPassSyncAndAliases(processor);
+  assert.equal(pass, log.at(-1));
+  assert.deepEqual(pass.groups, [0, 1]);
+  assert.equal(ps.deferredRenderBindGroupsMask, 0);
+  target._flushDeferredRenderBindGroups(processor, pass, null);
+  assert.deepEqual(pass.groups, [0, 1]);
+  assert.equal(ps.deferredRenderBindGroupsMask, 0);
+  assert.equal(resolved.length, 0);
+  ps.activePass.end();
+  assert.deepEqual(conflicts, []);
+});
 
 // ---- 3D twins: dirty slices, coalesced, copied in one compute pass where the format allows ----
 
