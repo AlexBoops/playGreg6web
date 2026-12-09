@@ -956,12 +956,33 @@ void NativeExecutor::Impl::watch_dispatch_call(Encoder& e, const wgpu::Buffer* i
 bool NativeExecutor::Impl::prepare_dispatch(Encoder& e) {
     remap_before_dispatch(e);
     if (invalid_binds_block(e, true)) return false;
+    // Guard against a stale group-0 bind group whose BGL differs from the compute pipeline's
+    // explicit pipeline layout: letting Dawn encode it invalidates the entire CommandBuffer (#3380).
+    if (e.active_compute && e.compute_valid && (e.want_mask & 1u) != 0 && e.want[0].usage &&
+        e.want[0].usage->layout) {
+        auto cit = compute_pipelines.find(*e.active_compute);
+        if (cit != compute_pipelines.end() && cit->second.expected_g0_bgl &&
+            cit->second.expected_g0_bgl.Get() != e.want[0].usage->layout.Get()) {
+            static uint32_t logged = 0;
+            if (logged < 8) {
+                ++logged;
+                std::fprintf(stderr,
+                             "[native-exec] skipped compute dispatch with group-0 BGL mismatch (cs=0x%016llx)\n",
+                             static_cast<unsigned long long>(cit->second.vs_hash));
+            }
+            ++stats.dispatches_skipped;
+            return false;
+        }
+    }
     e.ensure_compute();
     compute_pass_split_before(e);
     time_split_before(e, true);
     restore_compute_pipeline(e);
     bind_compute_fit_dummies(e);
-    flush_binds(e);
+    if (!flush_binds(e)) {
+        ++stats.dispatches_skipped;
+        return false;
+    }
     resolve_buffer_aliases(e);
     if (compute_scope_blocked(e)) {
         alias_post_dispatch(e);
