@@ -442,7 +442,26 @@ inline uint8_t recommended_storage_hint_format(pso::DxgiFormat guest_dxgi,
     if (const uint8_t int_twin = preferred_int_storage_intermediate_format(wgpu_format); int_twin != 0) {
         return int_twin;
     }
-    return wgpu_format;
+    // Map non-core HDR / wide / snorm float formats to their lossless core WebGPU storage format
+    // (Rgba16Float / Rgba8Snorm); keep core formats and Bgra8Unorm verbatim.
+    switch (wf) {
+        case F::Rg11b10Ufloat:
+        case F::R16Float:
+        case F::Rg16Float:
+        case F::Rgb10a2Unorm:
+        case F::R16Unorm:
+        case F::Rg16Unorm:
+        case F::Rgba16Unorm:
+        case F::R16Snorm:
+        case F::Rg16Snorm:
+        case F::Rgba16Snorm:
+            return static_cast<uint8_t>(F::Rgba16Float);
+        case F::R8Snorm:
+        case F::Rg8Snorm:
+            return static_cast<uint8_t>(F::Rgba8Snorm);
+        default:
+            return wgpu_format;
+    }
 }
 
 inline uint64_t resolve_stage_shader_hash(uint32_t visibility,
@@ -483,6 +502,20 @@ inline void record_storage_format_hint(StorageFormatHintKind kind,
     h.kind = kind;
     h.hits = 1;
     note_storage_format_hint(h);
+}
+
+inline void maybe_record_lossy_float_storage_hint(uint64_t shader_hash,
+                                                  uint32_t stage_visibility,
+                                                  uint32_t group_index,
+                                                  uint32_t binding,
+                                                  pso::DxgiFormat guest_dxgi,
+                                                  uint8_t target_format,
+                                                  uint8_t inter_format) {
+    if (!is_lossy_float_storage_redirect(target_format, inter_format)) {
+        return;
+    }
+    record_storage_format_hint(StorageFormatHintKind::FormatMismatch, shader_hash, stage_visibility, group_index,
+                               binding, guest_dxgi, target_format, inter_format, false, false);
 }
 
 }  // namespace playgta6::gpu::bridge
