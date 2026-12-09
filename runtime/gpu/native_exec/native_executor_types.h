@@ -122,6 +122,8 @@ struct PurgeAwareGate : CompileGate {
 extern PurgeAwareGate g_gate;
 extern std::atomic<bool> g_shader_jobs_stop;
 extern std::atomic<uint64_t> g_slot_timeouts;
+extern std::atomic<uint32_t> g_huge_compiles_inflight;
+constexpr uint64_t kHugeShaderBytes = 128u * 1024u;
 constexpr uint64_t kShaderSlotWaitNs = 500ull * 1000000ull;
 constexpr uint64_t kShaderSlotHardWaitNs = 1000ull * 1000000ull;
 extern CompileBudget g_budget;
@@ -534,6 +536,9 @@ struct AsyncSlot {
     // pipelines it rebuilds by it (recovery_replay_model.h).
     mutable uint64_t use_last = 0;
     mutable uint64_t use_count = 0;
+    // A mesh stage dispatch (compute: writes the mesh output) or a mesh draw (render: reads it);
+    // mesh_output_model.h.
+    bool mesh_output = false;
 };
 
 // Attachment formats (format codes) and sample count of the render pass a draw goes into. A render
