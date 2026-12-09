@@ -3,6 +3,20 @@
 
 namespace playgta6::gpu::native_exec {
 
+// Synthetic (`hash == 0`) helpers compile synchronously whenever the async compile queue is busy
+// so StorageRedirect copy-outs and depth/stencil twins never stall behind game shaders. Tiny game
+// shaders (`<= kTinySyncShaderBytes`) only take the fast-sync path while a huge (`>= 128 KiB`)
+// DXC compile is actively occupying Dawn's worker pool, preserving async pipeline-replay joining
+// during normal startup.
+static bool should_fast_sync_pipeline(bool synthetic, uint64_t total_bytes) {
+    const bool huge_active = g_huge_compiles_inflight.load(std::memory_order_relaxed) > 0;
+    if (synthetic) {
+        return huge_active ||
+               g_gate.inflight() >= std::max<int64_t>(2, static_cast<int64_t>(g_gate.cap()) / 2);
+    }
+    return huge_active && total_bytes <= kTinySyncShaderBytes;
+}
+
 bool NativeExecutor::Impl::create_render_pipeline2(const Packet& p) {
     const auto h = read_payload<GpuCreateRenderPipeline2Payload>(p);
     const PlEntry* pl = nullptr;
@@ -32,20 +46,27 @@ bool NativeExecutor::Impl::create_render_pipeline2(const Packet& p) {
         return s->worker_code_bytes ? s->worker_code_bytes : s->code.size();
     };
     const bool synthetic = vs && vs->hash == 0 && (!fs || fs->hash == 0);
-    const bool huge_busy = options.async_pipelines && !replaying &&
-                           (stage_bytes(vs) + stage_bytes(fs) >= kHugeShaderBytes) &&
+    const uint64_t total_bytes = stage_bytes(vs) + stage_bytes(fs);
+    const bool fast_sync =
+        options.async_pipelines && !replaying && should_fast_sync_pipeline(synthetic, total_bytes);
+    const bool huge_busy = options.async_pipelines && !replaying && (total_bytes >= kHugeShaderBytes) &&
                            g_huge_compiles_inflight.load(std::memory_order_relaxed) >= 1u;
-    const bool gated = !synthetic && !vs_inflight && !fs_inflight && (compile_gated() || huge_busy);
+    const bool gated = !synthetic && !fast_sync && !vs_inflight && !fs_inflight && (compile_gated() || huge_busy);
     bool vs_away = vs_inflight;
     bool fs_away = fs_inflight;
-    if (!gated && !backlog_full) {
+    if (fast_sync) {
+        if (vs_inflight) shader_here_now(vs);
+        if (fs_inflight) shader_here_now(fs);
+        vs_away = false;
+        fs_away = false;
+    } else if (!gated && !backlog_full) {
         vs_away = shader_on_worker(vs);
         fs_away = shader_on_worker(fs);
     } else {
         if (!vs_pending && !vs_inflight) shader_on_worker(vs);
         if (!fs_pending && !fs_inflight) shader_on_worker(fs);
     }
-    if (vs_away || fs_away || gated || backlog_full) {
+    if (!fast_sync && (vs_away || fs_away || gated || backlog_full)) {
         // Built once both shaders are ready and a compile slot is free (pump_deferred / a draw that needs it
         // within budget).
         RenderPipelineEntry e;
@@ -333,7 +354,9 @@ bool NativeExecutor::Impl::build_render_pipeline2(const GpuCreateRenderPipeline2
     } else if (options.async_pipelines) {
         const uint64_t total_bytes = (vs.worker_code_bytes ? vs.worker_code_bytes : vs.code.size()) +
                                      (fs ? (fs->worker_code_bytes ? fs->worker_code_bytes : fs->code.size()) : 0u);
-        create_render_async(rd, &e, total_bytes >= kHugeShaderBytes);
+        const bool synthetic = vs.hash == 0 && (!fs || fs->hash == 0);
+        const bool fast_sync = !replaying && should_fast_sync_pipeline(synthetic, total_bytes);
+        create_render_async(rd, &e, total_bytes >= kHugeShaderBytes, fast_sync);
     } else if (!created_valid([&] {
                    SyncCompileScope compiling;
                    e.pipeline = device.CreateRenderPipeline(&rd);
@@ -373,12 +396,26 @@ void NativeExecutor::Impl::keep_rebuild(uint32_t id, const GpuCreateRenderPipeli
     it->second.rebuild = std::move(rb);
 }
 
-void NativeExecutor::Impl::create_render_async(const wgpu::RenderPipelineDescriptor& rd, RenderPipelineEntry* e, bool is_huge) {
+void NativeExecutor::Impl::create_render_async(const wgpu::RenderPipelineDescriptor& rd, RenderPipelineEntry* e,
+                                               bool is_huge, bool fast_sync) {
     auto state = std::make_shared<PendingPipe>();
     std::shared_ptr<ReplayCapture> cap = replay_capture(&rd, nullptr);
     if (join_replay(cap, state)) {
         e->pending = std::move(state);
         ++stats.async_pipelines;
+        return;
+    }
+    if (fast_sync) {
+        if (!created_valid([&] {
+                SyncCompileScope compiling;
+                e->pipeline = device.CreateRenderPipeline(&rd);
+            })) {
+            e->failed = true;
+            e->pipeline = error_render_placeholder();
+            ++stats.invalid_pipelines;
+        } else if (cap && replay_rec) {
+            replay_commit(*replay_rec, *cap);
+        }
         return;
     }
     g_compile_pending.fetch_add(1, std::memory_order_relaxed);
@@ -401,12 +438,26 @@ void NativeExecutor::Impl::create_render_async(const wgpu::RenderPipelineDescrip
     ++stats.async_pipelines;
 }
 
-void NativeExecutor::Impl::create_compute_async(const wgpu::ComputePipelineDescriptor& cd, ComputePipelineEntry* e, bool is_huge) {
+void NativeExecutor::Impl::create_compute_async(const wgpu::ComputePipelineDescriptor& cd, ComputePipelineEntry* e,
+                                                bool is_huge, bool fast_sync) {
     auto state = std::make_shared<PendingPipe>();
     std::shared_ptr<ReplayCapture> cap = replay_capture(nullptr, &cd);
     if (join_replay(cap, state)) {
         e->pending = std::move(state);
         ++stats.async_pipelines;
+        return;
+    }
+    if (fast_sync) {
+        if (!created_valid([&] {
+                SyncCompileScope compiling;
+                e->pipeline = device.CreateComputePipeline(&cd);
+            })) {
+            e->failed = true;
+            e->pipeline = error_compute_placeholder();
+            ++stats.invalid_pipelines;
+        } else if (cap && replay_rec) {
+            replay_commit(*replay_rec, *cap);
+        }
         return;
     }
     g_compile_pending.fetch_add(1, std::memory_order_relaxed);
@@ -837,16 +888,21 @@ bool NativeExecutor::Impl::create_compute_pipeline2(const Packet& p) {
         cs_pending && shader_jobs_inflight.load(std::memory_order_relaxed) >= kMaxShaderWorkerBacklog;
     const uint64_t cs_bytes = cs ? (cs->worker_code_bytes ? cs->worker_code_bytes : cs->code.size()) : 0u;
     const bool synthetic = cs && cs->hash == 0;
+    const bool fast_sync =
+        options.async_pipelines && !replaying && should_fast_sync_pipeline(synthetic, cs_bytes);
     const bool huge_busy = options.async_pipelines && !replaying && cs_bytes >= kHugeShaderBytes &&
                            g_huge_compiles_inflight.load(std::memory_order_relaxed) >= 1u;
-    const bool gated = !synthetic && !cs_inflight && (compile_gated() || huge_busy);
+    const bool gated = !synthetic && !fast_sync && !cs_inflight && (compile_gated() || huge_busy);
     bool cs_away = cs_inflight;
-    if (!gated && !backlog_full) {
+    if (fast_sync) {
+        if (cs_inflight) shader_here_now(cs);
+        cs_away = false;
+    } else if (!gated && !backlog_full) {
         cs_away = shader_on_worker(cs);
     } else if (!cs_pending && !cs_inflight) {
         shader_on_worker(cs);
     }
-    if (cs_away || gated || backlog_full) {
+    if (!fast_sync && (cs_away || gated || backlog_full)) {
         ComputePipelineEntry ce;
         ce.pending = std::make_shared<PendingPipe>();
         ce.deferred = true;
@@ -922,7 +978,8 @@ bool NativeExecutor::Impl::build_compute_pipeline2(const GpuCreateComputePipelin
         ++stats.invalid_pipelines;
     } else if (options.async_pipelines) {
         const uint64_t cs_bytes = cs.worker_code_bytes ? cs.worker_code_bytes : cs.code.size();
-        create_compute_async(cd, &ce, cs_bytes >= kHugeShaderBytes);
+        const bool fast_sync = !replaying && should_fast_sync_pipeline(cs.hash == 0, cs_bytes);
+        create_compute_async(cd, &ce, cs_bytes >= kHugeShaderBytes, fast_sync);
     } else if (!created_valid([&] {
                    SyncCompileScope compiling;
                    ce.pipeline = device.CreateComputePipeline(&cd);
