@@ -13,6 +13,7 @@
 
 #include "gpu/bind_group_trace.h"
 #include "gpu/bind_group_create_log.h"
+#include "gpu/cube_array_heap.h"
 #include "gpu/depth_twin_helpers.h"
 #include "gpu/dyn_index_join.h"
 #include "gpu/empty_pass_elision.h"
@@ -260,12 +261,14 @@ StateBridgeDevice::~StateBridgeDevice() {
 void StateBridgeDevice::register_texture(uint32_t resource_id, const TextureInfo& info) {
     const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::TextureReplaced);
     bool replaced = false;
+    bool affects_cube_heap = info.depth_or_array_size >= 6u;
     uint32_t kept_floor = 0;
     uint32_t kept_offset = 0;
     {
         std::unique_lock lock(resources_mutex_);
         if (auto it = textures_.find(resource_id); it != textures_.end()) {
             const TextureInfo& old = it->second;
+            affects_cube_heap = affects_cube_heap || old.depth_or_array_size >= 6u;
             replaced = old.format != info.format || old.width != info.width || old.height != info.height ||
                        old.depth_or_array_size != info.depth_or_array_size || old.mip_levels != info.mip_levels ||
                        old.dimension != info.dimension;
@@ -290,6 +293,9 @@ void StateBridgeDevice::register_texture(uint32_t resource_id, const TextureInfo
         if (info.gpu_va != 0) {
             textures_by_va_.add_or_promote(info.gpu_va, resource_id);
         }
+    }
+    if (affects_cube_heap) {
+        cube_array_heap::CubeHeapRegistry::global().invalidate_placed_scan();
     }
     if (replaced) {
         retire_epoch_.fetch_add(1, std::memory_order_acq_rel);
@@ -432,11 +438,13 @@ void StateBridgeDevice::unregister_resources_quiet(std::span<const uint32_t> res
     }
     // Each lock once and each object map walked once for the whole batch (#2419): an LRU reclaim
     // unregisters up to a few thousand textures, and a walk of every map per texture was its cost.
+    bool retired_cube_texture = false;
     {
         std::unique_lock lock(resources_mutex_);
         for (const uint32_t resource_id : ids) {
             bool known = false;
             if (auto it = textures_.find(resource_id); it != textures_.end()) {
+                if (it->second.depth_or_array_size >= 6u) retired_cube_texture = true;
                 textures_by_va_.remove(it->second.gpu_va, resource_id);
                 textures_.erase(it);
                 known = true;
@@ -452,6 +460,9 @@ void StateBridgeDevice::unregister_resources_quiet(std::span<const uint32_t> res
                 retire_epoch_.fetch_add(1, std::memory_order_acq_rel);
             }
         }
+    }
+    if (retired_cube_texture) {
+        cube_array_heap::CubeHeapRegistry::global().invalidate_placed_scan();
     }
     {
         std::lock_guard lock(retire_mutex_);
@@ -1956,10 +1967,8 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
     static thread_local std::vector<uint8_t> page;
     page.resize(rt_arena::kPageBytes);
     for (const rt_arena::Upload& u : arena.take_uploads()) {
-        const bool ok = options_.rt_page_reader &&
-                        options_.rt_page_reader(u.page << rt_arena::kPageShift, page.data(), page.size());
-        if (!ok) {
-            std::fill(page.begin(), page.end(), uint8_t{0});
+        if (!rt_residency::read_arena_page_best_effort(options_.rt_page_reader, u.page << rt_arena::kPageShift,
+                                                       page.data(), page.size())) {
             arena.note_unreadable();
         }
         encoder.write_buffer(rt_buffers_[u.arena], static_cast<uint32_t>(rt_arena::slot_byte_offset(u.slot)),
@@ -8365,12 +8374,22 @@ bool CommandListBridge::prepare_st_spill(d3d::BindPoint bind_point,
         }
 
         const uint8_t own = static_cast<uint8_t>(host_texture_format(info, features));
+        const uint32_t stage_vis = le.visibility != 0 ? le.visibility : GpuShaderStageBits::Compute;
+        auto maybe_note_st_spill_hint = [&](uint8_t actual_fmt, bool depth, bool stencil) {
+            const uint8_t recommended = recommended_storage_hint_format(info.format, actual_fmt, depth, stencil);
+            if (recommended != 0 && le.storage_format != recommended) {
+                record_storage_format_hint(StorageFormatHintKind::FormatMismatch, shader_hash, stage_vis,
+                                           st_spill::kBindGroup, le.binding, info.format, actual_fmt,
+                                           le.storage_format, depth, stencil);
+            }
+        };
         const bool depth_texture =
             is_depth_stencil_format(info.format) || device_.is_depth_resource(e.resource_id);
         if (depth_texture) {
             const StSpillDepthTwinPlan dp = plan_st_spill_depth_twin(
                 info.format, info.created_format, view.aspect, le.storage_format, tex_3d, features);
             if (dp.supported) {
+                maybe_note_st_spill_hint(dp.depth_format != 0 ? dp.depth_format : own, true, dp.stencil);
                 st_spill::ResolvedTarget t{};
                 t.texture_id = e.resource_id;
                 t.intermediate_texture_id =
@@ -8392,8 +8411,7 @@ bool CommandListBridge::prepare_st_spill(d3d::BindPoint bind_point,
             ++stats_.storage_views_depth_untwinned;
             diagnostics_ |= BridgeDiag::StorageViewNoUsage;
             ++stats_.storage_views_without_usage;
-            record_storage_format_hint(StorageFormatHintKind::DepthUntwinned, shader_hash,
-                                       le.visibility != 0 ? le.visibility : GpuShaderStageBits::Compute,
+            record_storage_format_hint(StorageFormatHintKind::DepthUntwinned, shader_hash, stage_vis,
                                        st_spill::kBindGroup, le.binding, info.format,
                                        dp.depth_format != 0 ? dp.depth_format : own, le.storage_format, true,
                                        dp.stencil);
@@ -8402,6 +8420,7 @@ bool CommandListBridge::prepare_st_spill(d3d::BindPoint bind_point,
 
         // Fast path: native storage-writable texture -> scatter directly into its native view.
         if (info.storage && st_spill::is_native_storage_writable_format(own, features)) {
+            maybe_note_st_spill_hint(own, false, false);
             st_spill::ResolvedTarget t{};
             t.texture_id = e.resource_id;
             t.width = width;
@@ -8431,6 +8450,7 @@ bool CommandListBridge::prepare_st_spill(d3d::BindPoint bind_point,
                 }
             }
             if (renderable_color_storage_fallback(target_format, features)) {
+                maybe_note_st_spill_hint(target_format, false, false);
                 uint8_t inter_format = le.storage_format;
                 if (inter_format == 0 || is_lossy_float_storage_redirect(target_format, inter_format) ||
                     !storage_redirect_formats_compatible(target_format, inter_format, features, true)) {
@@ -8457,6 +8477,7 @@ bool CommandListBridge::prepare_st_spill(d3d::BindPoint bind_point,
             }
         }
 
+        maybe_note_st_spill_hint(own, false, false);
         diagnostics_ |= BridgeDiag::StorageViewNoUsage;
         ++stats_.storage_views_without_usage;
         return {};
@@ -9075,85 +9096,7 @@ bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state, const r
     const std::vector<rt_residency::AddressSource>& sources = state->layout_->rt_address_sources;
     rt_residency::DispatchInputs in;
     if (!sources.empty()) {
-        const d3d::BindPoint kBp = bind_point;
-        const d3d::RootSignature* rs = root_args_.root_signature(kBp);
-        in.root_param = [this, rs, kBp](uint32_t index, uint64_t* va) {
-            if (rs == nullptr || index >= rs->parameter_count()) {
-                return false;
-            }
-            const d3d::RootArgument& a = root_args_.argument(kBp, index);
-            if (!a.is_set || a.gpu_address == 0) {
-                return false;
-            }
-            *va = a.gpu_address;
-            return true;
-        };
-        in.root_constant = [this, rs, kBp](uint32_t index, uint32_t dword, uint32_t* value) {
-            if (rs == nullptr || index >= rs->parameter_count()) {
-                return false;
-            }
-            const auto c = root_args_.root_constants(kBp, index);
-            if (dword >= c.size()) {
-                return false;
-            }
-            *value = c[dword];
-            return true;
-        };
-        // User SGPR dword -> root signature slot (compute user data starts at kComputeUserDataBase).
-        in.user_data = [this, rs, kBp](uint32_t sgpr, uint32_t* value) {
-            uint32_t dword = 0;
-            if (rs == nullptr) return false;
-            const int pi = root_parameter_containing_user_sgpr(rs->desc(), true, sgpr, &dword, 0);
-            if (pi < 0) return false;
-            const d3d::RootParameterDesc& p = rs->desc().parameters[static_cast<size_t>(pi)];
-            if (p.parameter_type == d3d::RootParameterType::Constants32Bit) {
-                const auto c = root_args_.root_constants(kBp, static_cast<uint32_t>(pi));
-                if (dword >= c.size()) return false;
-                *value = c[dword];
-                return true;
-            }
-            if (p.parameter_type == d3d::RootParameterType::DescriptorTable) return false;
-            const d3d::RootArgument& a = root_args_.argument(kBp, static_cast<uint32_t>(pi));
-            if (!a.is_set || a.gpu_address == 0 || dword > 1) return false;
-            *value = dword == 0 ? static_cast<uint32_t>(a.gpu_address) : static_cast<uint32_t>(a.gpu_address >> 32);
-            return true;
-        };
-        in.user_data_failure = [rs](uint32_t sgpr) {
-            if (rs == nullptr) return rt_residency::Unresolved::NoInput;
-            uint32_t dword = 0;
-            const int pi = root_parameter_containing_user_sgpr(rs->desc(), true, sgpr, &dword, 0);
-            if (pi < 0) return rt_residency::Unresolved::OutOfRange;
-            if (rs->desc().parameters[static_cast<size_t>(pi)].parameter_type == d3d::RootParameterType::DescriptorTable) {
-                return rt_residency::Unresolved::DescriptorTable;
-            }
-            return rt_residency::Unresolved::Unbound;
-        };
-        // A user_data dword holding a descriptor table: its slots sit in guest descriptor memory
-        // (heap cpu_address + index * increment), 32-byte GFX10 descriptors.
-        in.descriptor_table = [this, rs, kBp](uint32_t sgpr, rt_residency::DescriptorTableRef* t) {
-            uint32_t dword = 0;
-            if (rs == nullptr) return false;
-            const int pi = root_parameter_containing_user_sgpr(rs->desc(), true, sgpr, &dword, 0);
-            if (pi < 0) return false;
-            const d3d::RootParameterDesc& p = rs->desc().parameters[static_cast<size_t>(pi)];
-            if (p.parameter_type != d3d::RootParameterType::DescriptorTable) return false;
-            const d3d::RootArgument& a = root_args_.argument(kBp, static_cast<uint32_t>(pi));
-            if (!a.is_set || a.heap == nullptr || a.heap->desc().cpu_address == 0 || a.base_index >= a.heap->capacity() ||
-                a.heap->increment() < 32) {
-                return false;
-            }
-            uint64_t slots = 0;
-            for (const d3d::DescriptorRangeDesc& r : p.ranges) slots += r.num_descriptors;
-            const uint64_t avail = a.heap->capacity() - a.base_index;
-            t->truncated = slots > avail;
-            t->count = static_cast<uint32_t>(std::min<uint64_t>(std::min(slots, avail), rt_residency::kMaxTableDescriptors + 1));
-            t->stride = a.heap->increment();
-            t->address = a.heap->desc().cpu_address + uint64_t{a.base_index} * t->stride;
-            return true;
-        };
-        in.read_guest = [this](uint64_t addr, void* dst, size_t bytes) {
-            return device_.rt_read_guest(addr, dst, bytes);
-        };
+        populate_rt_dispatch_inputs(root_args_, bind_point, device_, &in);
     }
     const uint32_t group =
         device_.rt_prepare_dispatch(*state->layout_->groups[rt_arena::kBindGroup], ranges, encoder_,
@@ -9391,7 +9334,7 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
     // clamps without intervening UAV writes to their argument/count buffers are batched into
     // same-pipeline patchable slots (omitting redundant SetComputePipeline and pass churn).
     const bool batchable = e.kind == IndirectKind::Draw || e.kind == IndirectKind::DrawIndexed;
-    const bool dispatch_batchable = e.kind == IndirectKind::Dispatch && e.constant_count == 0;
+    const bool dispatch_batchable = e.kind == IndirectKind::Dispatch && e.constant_count == 0 && split_slots == 0;
     if (batchable) {
         dispatch_clamp_batch_.close();
         clamp_batch_.scan(encoder_.data(), encoder_.size());
@@ -9633,10 +9576,11 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
     if (writer_trace::global().enabled()) {
         trace_indirect_sample(e);
     }
-    // PG6_INDIRECT_SPLIT: each dispatch command runs as `split_slots` chained dispatches (slot k reads
-    // the k-th 65535-group share of x; see indirect_dispatch_split.h for what consumers still lack).
-    const uint32_t split_slots = e.kind == IndirectKind::Dispatch && indirect_split::enabled()
-                                     ? indirect_split::slots_for(count, kIndirectWindowBytes)
+    // Selective oversize indirect dispatch splitting (on by default; PG6_INDIRECT_SPLIT=0 disables):
+    // shaders observed with valid 65535 < max_x <= kMaxBogusDim run as chained 256-byte slots.
+    const uint64_t cs_shader = compute_pso_ != nullptr ? compute_pso_->key_.cs_shader : 0ull;
+    const uint32_t split_slots = e.kind == IndirectKind::Dispatch
+                                     ? indirect_split::slots_for_shader(cs_shader, count, kIndirectWindowBytes)
                                      : 0u;
     emit_indirect_clamp(e, count, &ring, &base, rect_list_expand, split_slots);
     if (e.kind == IndirectKind::DispatchMesh) {

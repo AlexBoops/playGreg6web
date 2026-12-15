@@ -1,5 +1,6 @@
 // NativeExecutor::Impl translation unit: native_exec_pass_encode.cpp
 #include "gpu/native_exec/native_executor_encoder.h"
+#include "gpu/native_exec/cube_array_pack.h"
 
 namespace playgta6::gpu::native_exec {
 
@@ -49,10 +50,11 @@ void NativeExecutor::Impl::begin_explicit_pass(Encoder& e, const BeginPassCmd& b
     e.end_active();
     if (!options.dump_targets_at.empty()) dump_note_run_end(e.enc);
     refresh_depth_twins(e.enc, &e, &e);
-    for (uint32_t i = 0; i < b.color_count; ++i) {  // a twinned color target (norm16, float -> depth): its twin goes stale
+    for (uint32_t i = 0; i < b.color_count; ++i) {  // a twinned or cubemap color target: its twin/pack goes stale
         auto cit = b.colors[i].swapchain ? textures.end() : textures.find(b.colors[i].texture_id);
         if (cit != textures.end() &&
-            (cit->second.norm_twin.tex || cit->second.float_depth_twin.tex || cit->second.rgb9e5_twin.tex))
+            (cit->second.norm_twin.tex || cit->second.float_depth_twin.tex || cit->second.rgb9e5_twin.tex ||
+             (cit->second.geom.dimension == 1 && cit->second.geom.depth_or_layers >= 6u)))
             ++cit->second.depth_gen;
     }
     if (b.has_ds && ((!b.ds.depth_read_only && b.ds.depth_load_op != 0) ||
@@ -982,7 +984,9 @@ void NativeExecutor::Impl::watch_dispatch_call(Encoder& e, const wgpu::Buffer* i
 // The group 0 remap, then the bind groups and buffer aliases, in the order both dispatch kinds need them.
 // False = the dispatch is dropped (blocked binds or compute scope).
 bool NativeExecutor::Impl::dispatch_needs_stale_twin_refresh(const Encoder& e) const {
-    if (rgb9e5_twin_sources.empty() && float_depth_twin_sources.empty()) return false;
+    const auto& cube_pack = cube_array_pack_for(this);
+    const bool has_cubes = cube_pack.has_active_layers() && static_cast<bool>(cube_pack.cube_view());
+    if (rgb9e5_twin_sources.empty() && float_depth_twin_sources.empty() && !has_cubes) return false;
     auto reads_any_view = [&](const TextureEntry& t, uint32_t slot) -> bool {
         for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
             if (!(e.want_mask & (1u << g)) || !e.want[g].usage) continue;
@@ -1008,6 +1012,29 @@ bool NativeExecutor::Impl::dispatch_needs_stale_twin_refresh(const Encoder& e) c
         const TextureEntry& t = it->second;
         if (t.float_depth_twin.tex && t.float_depth_twin.gen != t.depth_gen && reads_any_view(t, kFloatDepthSlot))
             return true;
+    }
+    if (has_cubes) {
+        const void* cv = cube_pack.cube_view().Get();
+        bool binds_cube = false;
+        for (uint32_t g = 0; g < Encoder::kBindSlots && !binds_cube; ++g) {
+            if (!(e.want_mask & (1u << g)) || !e.want[g].usage) continue;
+            for (const wgpu::BindGroupEntry& en : e.want[g].usage->entries) {
+                if (en.textureView && en.textureView.Get() == cv) { binds_cube = true; break; }
+            }
+        }
+        if (binds_cube && cube_pack.has_stale_layers([&](const CubePackLayerState& st, CubePackSource* out) -> bool {
+                auto it = textures.find(st.resource_id);
+                if (it == textures.end() || !it->second.texture) return false;
+                const TextureEntry& t = it->second;
+                out->content_gen = t.depth_gen;
+                out->texture = (t.geom.format == 14u && st.dxgi_format == cube_array_heap::kDxgiFormatR9G9B9E5 &&
+                                t.rgb9e5_twin.tex)
+                                   ? t.rgb9e5_twin.tex
+                                   : t.texture;
+                return static_cast<bool>(out->texture);
+            })) {
+            return true;
+        }
     }
     return false;
 }
@@ -1316,6 +1343,10 @@ bool NativeExecutor::Impl::draw_ready(Encoder& e) {
 }
 
 bool NativeExecutor::Impl::draw_allowed(Encoder& e) {
+    if (e.rpass && dispatch_needs_stale_twin_refresh(e)) {
+        e.end_for_copy();
+        refresh_depth_twins(e.enc, nullptr, &e);
+    }
     e.ensure_render();
     if (invalid_binds_block(e, false)) return false;
     if (e.variant_blocked) {
@@ -1358,53 +1389,77 @@ bool NativeExecutor::Impl::draw_allowed(Encoder& e) {
         }
         bind_fit_dummies(e, it->second.fit);
         if (e.view_dim_binds) note_view_dim_dummy(it->second.vs_hash, it->second.fs_hash);
-        if (e.sample_type_binds) note_sample_type_hints(e, it->second, it->second.auto_meta.remap, false);
+        if (e.sample_type_binds) note_sample_type_hints(e, it->second, it->second.auto_meta.remap, false, &it->second);
+    }
+    return true;
+}
+
+bool NativeExecutor::Impl::stage_owns_sample_type_binding(uint64_t hash, uint32_t group, uint32_t wgsl_binding,
+                                                          uint32_t orig_binding, const ShaderEntry* shader) {
+    if (shader != nullptr && shader->groups_cache) {
+        return wgsl_groups_own_texture_binding(*shader->groups_cache, group, wgsl_binding);
+    }
+    if (hash != 0 && reflection.shader_count() != 0) {
+        if (const reflect::StageRecord* rec = reflection.lookup_hash(hash)) {
+            return stage_record_owns_texture_binding(*rec, group, orig_binding);
+        }
     }
     return true;
 }
 
 // A draw / dispatch that bound sample-type dummies: each such entry, by the stage(s) of the pipeline
-// (sample_type_hints_model.h). The vertex and fragment stage are both named (the hint's consumer keeps
-// the stage whose own reflection has a texture there). A remapped group 0 is skipped: its bindings
+// (sample_type_hints_model.h), gated on stage binding ownership so vertex stages never receive
+// spurious hints for fragment-only texture bindings. A remapped group 0 is skipped: its bindings
 // are the title's, not the WGSL's (get_remapped records it: note_remap_sample_type_hint).
-void NativeExecutor::Impl::note_sample_type_hints(const Encoder& e, const AsyncSlot& pipe, bool g0_remap, bool compute) {
+void NativeExecutor::Impl::note_sample_type_hints(const Encoder& e, const AsyncSlot& pipe, bool g0_remap, bool compute,
+                                                  const RenderPipelineEntry* rpe) {
+    const ShaderEntry* vs_sh = rpe && rpe->rebuild ? rpe->rebuild->vs.get() : nullptr;
+    const ShaderEntry* fs_sh = rpe && rpe->rebuild ? rpe->rebuild->fs.get() : nullptr;
     for (uint32_t g = 0; g < e.sample_type_groups.size(); ++g) {
         if (!(e.sample_type_binds >> g & 1u) || !e.sample_type_groups[g] || (g == 0 && g0_remap)) continue;
         for (const SampleTypeDummy& d : *e.sample_type_groups[g]) {
-            auto note = [&](uint64_t hash, uint8_t stage, uint32_t shift) {
+            auto note = [&](uint64_t hash, uint8_t stage, uint32_t shift, const ShaderEntry* sh) {
                 if (g == 0 && d.binding < shift) return;
-                if (sample_type_hints.note(hash, stage, g, g == 0 ? d.binding - shift : d.binding, d.format))
-                    ++stats.sample_type_hints;
+                const uint32_t orig_binding = g == 0 ? d.binding - shift : d.binding;
+                if (!compute && !stage_owns_sample_type_binding(hash, g, d.binding, orig_binding, sh)) return;
+                if (sample_type_hints.note(hash, stage, g, orig_binding, d.format)) ++stats.sample_type_hints;
             };
             if (compute) {
-                note(pipe.vs_hash, 2, pipe.vs_g0_shift);
+                note(pipe.vs_hash, 2, pipe.vs_g0_shift, nullptr);
             } else {
-                note(pipe.vs_hash, 0, pipe.vs_g0_shift);
-                note(pipe.fs_hash, 1, pipe.fs_g0_shift);
+                note(pipe.vs_hash, 0, pipe.vs_g0_shift, vs_sh);
+                note(pipe.fs_hash, 1, pipe.fs_g0_shift, fs_sh);
             }
         }
     }
 }
 
 // A remapped group 0 that bound a dummy where the WGSL declares a float texture and the title's group has an
-// integer view (RemapPicker::pick_integer_texture): the hint, by the pipeline's stage(s). `binding` is the
-// WGSL's (renumbered by the stage's group0_binding_shift).
+// integer view (RemapPicker::pick_integer_texture): the hint, by the pipeline's stage(s), gated on stage
+// binding ownership. `binding` is the WGSL's (renumbered by the stage's group0_binding_shift).
 void NativeExecutor::Impl::note_remap_sample_type_hint(bool compute, uint32_t pipeline_id, uint32_t binding, uint8_t format) {
     const AsyncSlot* pipe = nullptr;
+    const RenderPipelineEntry* rpe = nullptr;
     if (compute) {
         if (auto it = compute_pipelines.find(pipeline_id); it != compute_pipelines.end()) pipe = &it->second;
     } else if (auto it = render_pipelines.find(pipeline_id); it != render_pipelines.end()) {
         pipe = &it->second;
+        rpe = &it->second;
     }
     if (!pipe) return;
-    auto note = [&](uint64_t hash, uint8_t stage, uint32_t shift) {
-        if (binding >= shift && sample_type_hints.note(hash, stage, 0, binding - shift, format)) ++stats.sample_type_hints;
+    const ShaderEntry* vs_sh = rpe && rpe->rebuild ? rpe->rebuild->vs.get() : nullptr;
+    const ShaderEntry* fs_sh = rpe && rpe->rebuild ? rpe->rebuild->fs.get() : nullptr;
+    auto note = [&](uint64_t hash, uint8_t stage, uint32_t shift, const ShaderEntry* sh) {
+        if (binding < shift) return;
+        const uint32_t orig_binding = binding - shift;
+        if (!compute && !stage_owns_sample_type_binding(hash, 0, binding, orig_binding, sh)) return;
+        if (sample_type_hints.note(hash, stage, 0, orig_binding, format)) ++stats.sample_type_hints;
     };
     if (compute) {
-        note(pipe->vs_hash, 2, pipe->vs_g0_shift);
+        note(pipe->vs_hash, 2, pipe->vs_g0_shift, nullptr);
     } else {
-        note(pipe->vs_hash, 0, pipe->vs_g0_shift);
-        note(pipe->fs_hash, 1, pipe->fs_g0_shift);
+        note(pipe->vs_hash, 0, pipe->vs_g0_shift, vs_sh);
+        note(pipe->fs_hash, 1, pipe->fs_g0_shift, fs_sh);
     }
 }
 

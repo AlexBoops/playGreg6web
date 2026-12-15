@@ -195,11 +195,32 @@ struct NativeExecutor::Impl {
     uint64_t gate_events_ns = 0;
     // Bounded live pack-backed ShaderModule LRU (shader_module_lru.h) + bounded shader worker backlog.
     static constexpr uint64_t kMaxShaderWorkerBacklog = 16;
+    static constexpr uint64_t kMaxColdShaderWorkerBacklog = 4;
     ShaderModuleLru shader_module_lru;
     std::vector<ShaderRef> pending_worker_shaders;
     std::unordered_set<uint32_t> shader_lru_pinned_scratch;
     std::atomic<uint64_t> shader_jobs_inflight{0};
     bool deferred_has_pending_shaders = false;
+    bool deferred_pump_dirty = false;
+    // Per-device async pipeline counter (shared_ptr so late callbacks after device loss cannot touch a fresh device).
+    std::shared_ptr<std::atomic<uint32_t>> async_pipes_inflight;
+    WGPUDevice async_pipes_device = nullptr;
+    uint64_t async_pipes_recovery_epoch = 0;
+    const std::shared_ptr<std::atomic<uint32_t>>& async_pipes_counter() {
+        const WGPUDevice cur = device.Get();
+        if (!async_pipes_inflight || async_pipes_device != cur || async_pipes_recovery_epoch != stats.recoveries) {
+            async_pipes_inflight = std::make_shared<std::atomic<uint32_t>>(0u);
+            async_pipes_device = cur;
+            async_pipes_recovery_epoch = stats.recoveries;
+        }
+        return async_pipes_inflight;
+    }
+    uint32_t async_pipes_inflight_count() {
+        return async_pipes_counter()->load(std::memory_order_relaxed);
+    }
+    uint32_t active_shader_workers() const {
+        return use_shader_workers ? shader_workers.size() : 0u;
+    }
     uint64_t shader_evictions_since_collect = 0;
     uint64_t shader_evicted_wgsl_since_collect = 0;
     static constexpr uint64_t kShaderCollectWgslBytes = uint64_t{1} << 20;
@@ -832,7 +853,7 @@ struct NativeExecutor::Impl {
     static std::string dawn_wgsl(std::string_view text);
     static std::optional<std::string> pack_text(const std::shared_ptr<WgslPack>& pk, const ShaderEntry& e);
     static void materialize_on_worker(const wgpu::Device& device, const std::shared_ptr<WgslPack>& pk, ShaderEntry& e);
-    bool shader_on_worker(const ShaderRef& e);
+    bool shader_on_worker(const ShaderRef& e, bool priority = false);
     // Waits on `shader_workers` while pumping Dawn `ProcessEvents()` in short slices so finished
     // async pipeline callbacks release their `g_gate` compile slots instead of starving workers.
     template <class Pred>
@@ -962,7 +983,7 @@ struct NativeExecutor::Impl {
 
     // ---- pipelines ----
     bool create_render_pipeline2(const Packet& p);
-    bool compile_gated();
+    bool compile_gated(bool want_hot = false);
     void defer_pipeline(std::unordered_map<uint32_t, DeferredPipe>& m, uint32_t id, const Packet& p, const PlEntry* pl,
                         ShaderRef a, ShaderRef b, bool gated = false);
     bool build_render_pipeline2(const GpuCreateRenderPipeline2Payload& h, const PlEntry* pl, const ShaderEntry& vs,
@@ -1318,7 +1339,10 @@ struct NativeExecutor::Impl {
     bool invalid_binds_block(Encoder& e, bool dispatch);
     bool draw_ready(Encoder& e);
     bool draw_allowed(Encoder& e);
-    void note_sample_type_hints(const Encoder& e, const AsyncSlot& pipe, bool g0_remap, bool compute);
+    bool stage_owns_sample_type_binding(uint64_t hash, uint32_t group, uint32_t wgsl_binding, uint32_t orig_binding,
+                                        const ShaderEntry* shader);
+    void note_sample_type_hints(const Encoder& e, const AsyncSlot& pipe, bool g0_remap, bool compute,
+                                const RenderPipelineEntry* rpe = nullptr);
     void note_remap_sample_type_hint(bool compute, uint32_t pipeline_id, uint32_t binding, uint8_t format);
     void note_dispatch_dummies(const Encoder& e);
     void note_view_dim_dummy(uint64_t vs, uint64_t fs);
