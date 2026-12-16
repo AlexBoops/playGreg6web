@@ -125,7 +125,9 @@ mod manifest;
 mod multistage;
 mod naga_ir;
 mod pipeline;
+mod sbuf_strides;
 mod sidecar;
+mod tex_bank;
 mod types;
 
 #[cfg(test)]
@@ -168,6 +170,11 @@ pub use self::sidecar::{
     SidecarStageEntry, SidecarStageInput, StSpillEntry, StageReflectionSidecar, StageRoPack,
     StageStSpill,
 };
+pub use self::sbuf_strides::{
+    SBUF_STRIDE_GLOBAL_NAME, SBUF_STRIDE_MAX_SLOTS, SbufStrideEntry, SbufStrideTarget,
+    StageSbufStrides,
+};
+pub use self::tex_bank::TexBankKind;
 pub(crate) use self::types::pipeline_layout_hash;
 pub use self::types::{
     BindGroupLayoutDesc, BindingArraySize, BindingLayout, BindingSide, BufferBindingType,

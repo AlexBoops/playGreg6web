@@ -139,7 +139,7 @@ constexpr uint64_t kColdDeferHugeBytes = 256u * 1024u;
 constexpr uint64_t kGiantShaderBytes = 512u * 1024u;
 // Tiny / synthetic (hash == 0) helper pipelines compile synchronously when the async pool is
 // busy with huge DXC compiles so StorageRedirect copy-outs and tiny shaders never starve.
-constexpr uint64_t kTinySyncShaderBytes = 32u * 1024u;
+constexpr uint64_t kTinySyncShaderBytes = 8u * 1024u;
 constexpr uint64_t kShaderSlotWaitNs = 500ull * 1000000ull;
 constexpr uint64_t kShaderSlotHardWaitNs = 1000ull * 1000000ull;
 extern CompileBudget g_budget;
@@ -653,8 +653,14 @@ struct TextureEntry {
     TwinSlot rgb9e5_twin;
     // Cross-type same-bpp bit-exact reinterpret copy (rgba8uint -> rgba8unorm, float/unorm -> uint/sint):
     // refreshed via CopyTextureToBuffer + CopyBufferToTexture when depth_gen moves.
+    // Primary slot + overflow list when one texture is bound under multiple bitcast formats (e.g. r32sint + r32uint).
     TwinSlot bitcast_twin;
     uint8_t bitcast_twin_fmt = 0;
+    struct ExtraBitcastTwin {
+        uint8_t fmt = 0;
+        TwinSlot slot;
+    };
+    std::vector<ExtraBitcastTwin> extra_bitcast_twins;
     // refresh_depth_twins' look-ahead found no read of the twins in [from, until) of encoder `enc` at depth_gen
     // `gen`: a later pass boundary of that encoder before `until` skips the scan.
     struct TwinLook {
@@ -1128,7 +1134,7 @@ struct RemapResult {
     std::shared_ptr<const BgUsage> usage;  // its storage-capable resources (null: none)
 };
 struct AliasKernels {
-    wgpu::ComputePipeline copy1, copy2, merge;
+    wgpu::ComputePipeline copy1, copy1_vec4, copy2, merge;
     std::unordered_map<uint64_t, wgpu::ComputePipeline> tex_merge;
     bool ready = false;
 };

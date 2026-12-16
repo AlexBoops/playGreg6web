@@ -231,6 +231,7 @@ constexpr uint32_t kMaxGiantCompilesInflight = 1u;
 constexpr uint32_t kMaxGiantCompilesWhenIdle = 2u;
 constexpr uint32_t kMaxHotAsyncPipelinesInflight = 4u;
 constexpr uint32_t kMaxColdAsyncPipelinesInflight = 2u;
+constexpr uint32_t kMaxWarmColdAsyncPipelinesInflight = 3u;
 inline constexpr uint32_t effective_giant_compile_cap(bool has_hot_sub_giant) noexcept {
     return has_hot_sub_giant ? kMaxGiantCompilesInflight : kMaxGiantCompilesWhenIdle;
 }
@@ -270,6 +271,20 @@ inline constexpr uint32_t effective_async_pipeline_cap(uint32_t gate_cap, uint32
     return avail < limit ? avail : limit;
 }
 
+// Warm-cache variant: when Dawn's blob cache is warm (>= 85% hits), cold prewarm may keep up to
+// `kMaxWarmColdAsyncPipelinesInflight` (3) pipelines in flight (clamped to `avail`, preserving
+// shader-worker headroom inside `CompileGate`) so Dawn's 2 worker threads never sit idle between
+// fast blob-cache loads while draining reached heavy/giant shaders during loading.
+inline constexpr uint32_t effective_async_pipeline_cap_for_cache(uint32_t gate_cap, uint32_t shader_worker_threads,
+                                                                 bool want_hot, bool warm_cache) noexcept {
+    if (want_hot || !warm_cache) return effective_async_pipeline_cap(gate_cap, shader_worker_threads, want_hot);
+    if (gate_cap == 0u) return 0u;
+    const uint32_t half_gate = gate_cap / 2u;
+    const uint32_t shader_reserve = shader_worker_threads < half_gate ? shader_worker_threads : half_gate;
+    const uint32_t avail = gate_cap > shader_reserve ? (gate_cap - shader_reserve) : 1u;
+    return avail < kMaxWarmColdAsyncPipelinesInflight ? avail : kMaxWarmColdAsyncPipelinesInflight;
+}
+
 // Three-tier priority ordering for hot deferred pipelines / shader-worker kicks:
 //   Tier 0 (< huge_bytes, < 128 KiB): shortest-job-first (fast shaders clear in milliseconds).
 //   Tier 1 (huge_bytes..giant_bytes, 128..512 KiB G-buffer/mesh): highest hot_hits first, then shortest.
@@ -307,6 +322,67 @@ inline constexpr bool deferred_cold_precedes(uint64_t a_bytes, uint64_t b_bytes,
     if (a_heavy != b_heavy) return a_heavy;
     if (a_heavy) return a_bytes > b_bytes;
     return a_bytes < b_bytes;
+}
+
+// Fast-sync threshold when a huge (>= 128 KiB) DXC compile occupies Dawn's async worker pool:
+// - Tiny (<= 16 KiB) shaders (startup/UI/blit) and synthetic helpers always bypass Dawn's FIFO so
+//   startup never stalls 45s behind cold giant prewarm compiles.
+// - Hot <= 64 KiB shaders bypass Dawn's FIFO up to the caller's 500 ms/frame `pipe_budget` cap.
+// - Cold > 16 KiB and any > 64 KiB shaders stay strictly async so Frame 1 never trips the 30s watchdog.
+inline constexpr uint64_t kFastSyncColdTinyBytes = 24u * 1024u;
+inline constexpr uint64_t kFastSyncWhenHugeBytes = 64u * 1024u;
+
+inline constexpr bool should_fast_sync_for_state(bool synthetic, bool hot, uint64_t total_bytes,
+                                                 uint64_t huge_bytes, uint32_t huge_inflight,
+                                                 int64_t gate_inflight, uint32_t gate_cap) noexcept {
+    if (synthetic) {
+        const int64_t half_cap = static_cast<int64_t>(gate_cap) / 2;
+        const int64_t thresh = half_cap > 2 ? half_cap : 2;
+        return huge_inflight > 0u || gate_inflight >= thresh;
+    }
+    if (huge_inflight == 0u || total_bytes >= huge_bytes) return false;
+    if (total_bytes <= kFastSyncColdTinyBytes) return true;
+    return hot && total_bytes <= kFastSyncWhenHugeBytes;
+}
+
+// True when background pipeline prewarm may submit another pipeline without oversubscribing the
+// compile gate (replaces strict `compile_pending == 0` which starved prewarm for 415 s whenever a
+// single giant shader was compiling).
+inline constexpr bool prewarm_has_compile_headroom(int64_t gate_inflight, uint32_t gate_cap,
+                                                   int64_t compile_pending) noexcept {
+    const int64_t limit = gate_cap > 0u ? static_cast<int64_t>(gate_cap) : static_cast<int64_t>(kBrowserCompileBudget);
+    return gate_inflight < limit && compile_pending < limit;
+}
+
+// Backlog-aware prewarm headroom: queued shader-worker jobs (counted in `compile_pending` but not
+// occupying a `CompileGate` slot) must not stall prewarm whenever `cold_pipe_cap + shader_backlog`
+// equals `gate_cap`; prewarm still yields immediately once active compiles (`gate_inflight`) reach
+// the compile cap.
+inline constexpr bool prewarm_has_compile_headroom_with_backlog(int64_t gate_inflight, uint32_t gate_cap,
+                                                                int64_t compile_pending,
+                                                                int64_t allowed_shader_backlog) noexcept {
+    const int64_t limit = gate_cap > 0u ? static_cast<int64_t>(gate_cap) : static_cast<int64_t>(kBrowserCompileBudget);
+    const int64_t pending_limit = limit + (allowed_shader_backlog > 0 ? allowed_shader_backlog : 0);
+    return gate_inflight < limit && compile_pending < pending_limit;
+}
+
+// Per-pipeline WaitAny slice in await_pipe(): first wait allows up to 150 ms (or full allowance
+// for fullscreen / lone compiles) so blob-cache hits and fast compiles finish with zero skips;
+// once a compiling pipeline has already timed out a wait (proving a multi-second cold DXC compile),
+// subsequent draws/dispatches poll non-blockingly (0 ns normal, <= 5 ms fullscreen) instead of
+// re-burning 150 ms every frame while it compiles in the background.
+inline constexpr uint64_t kAsyncPipeFirstWaitMaxNs = 150ull * 1000000ull;
+inline constexpr uint64_t kAsyncPipeBackoffFullscreenNs = 5ull * 1000000ull;
+
+inline constexpr uint64_t effective_async_pipe_wait_ns(uint64_t allowance_ns, bool fullscreen, bool others_waiting,
+                                                       uint32_t prior_timeouts) noexcept {
+    if (allowance_ns == 0u || allowance_ns == ~uint64_t{0}) return allowance_ns;
+    if (prior_timeouts > 0u) {
+        if (!fullscreen) return 0u;
+        return allowance_ns < kAsyncPipeBackoffFullscreenNs ? allowance_ns : kAsyncPipeBackoffFullscreenNs;
+    }
+    if (fullscreen || !others_waiting) return allowance_ns;
+    return allowance_ns < kAsyncPipeFirstWaitMaxNs ? allowance_ns : kAsyncPipeFirstWaitMaxNs;
 }
 
 }  // namespace playgta6::gpu::native_exec

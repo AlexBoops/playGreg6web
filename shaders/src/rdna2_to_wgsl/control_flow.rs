@@ -27,7 +27,7 @@ use super::exec_predication::{
     is_exec_run_gateable_inst, is_exec_run_memory_or_image_inst, is_exec_run_noop_bridge_inst,
 };
 use super::ir_state::{IrEmitter, LdsAccessKind, LdsHazard, insert_type};
-use super::isa_helpers::{ChoiceWrite, vopc_sdwab_sdst};
+use super::isa_helpers::vopc_sdwab_sdst;
 use super::subgroup_exec::emit_dispatch_switch_body;
 use super::types::WgslBindingInfo;
 
@@ -76,7 +76,7 @@ impl IrEmitter {
     }
 
     fn translate_instruction_inner(&mut self, inst_idx: usize, inst: &Rdna2Instruction) {
-
+        self.tsharp_dims.cur_inst_idx = inst_idx;
         let exec_write = classify_exec_mask_op(inst);
         let handled = match &inst.detail {
             Rdna2Detail::Sop1 {
@@ -109,6 +109,9 @@ impl IrEmitter {
                     && self.exec_known_one
                     && *ssrc0 == 126
                     && matches!(*op, 0x03 | 0x04)
+                    && !(self.wave_lane_exec_active()
+                        && !self.in_nonuniform_cf()
+                        && self.tsharp_dims.wave_ballot_exec.contains(&inst_idx))
                 {
                     129
                 } else {
@@ -132,24 +135,7 @@ impl IrEmitter {
                 ssrc1,
                 literal,
             } => {
-                if let Some(write_len) = self.choice_def_writes.get(&inst_idx).map(Vec::len) {
-                    for i in 0..write_len {
-                        let (choice_id, write) = self.choice_def_writes[&inst_idx][i];
-                        if let Some(&sel_local) = self.choice_sel_locals.get(choice_id) {
-                            let val = match write {
-                                ChoiceWrite::Const(arm) => self.lit_u32(arm),
-                                ChoiceWrite::CopySgpr(reg) => self.load_sgpr_u32(reg),
-                                ChoiceWrite::SelectFromScc => {
-                                    let scc = self.load_scc();
-                                    let zero = self.lit_u32(0);
-                                    let one = self.lit_u32(1);
-                                    self.emit_select(scc, zero, one)
-                                }
-                            };
-                            self.store_local(sel_local, val);
-                        }
-                    }
-                }
+                self.emit_choice_def_writes(inst_idx);
                 self.translate_sop2(*op, *sdst, *ssrc0, *ssrc1, *literal)
             }
             Rdna2Detail::Smem {
@@ -161,6 +147,7 @@ impl IrEmitter {
                 ..
             } => {
                 self.record_cube_array_tsharp_fetch(inst_idx, *op, *sdata, *soffset, *offset);
+                self.record_tex_bank_desc_fetch(inst_idx, *op, *sdata, *soffset, *offset);
                 self.translate_smem(inst_idx, *op, *sdata, *sbase, *soffset, *offset)
             }
             Rdna2Detail::Vop1 {
@@ -215,6 +202,7 @@ impl IrEmitter {
                 src0,
                 literal,
             } => {
+                self.emit_choice_def_writes(inst_idx);
                 if *src0 == 0xF9
                     && let Some(w1) = *literal
                 {
@@ -252,9 +240,13 @@ impl IrEmitter {
                 neg,
                 op_sel,
                 literal,
-            } => self.translate_vop3(
-                *op, *vdst, *sdst, *src0, *src1, *src2, *clamp, *omod, *abs, *neg, *op_sel, *literal,
-            ),
+            } => {
+                self.emit_choice_def_writes(inst_idx);
+                self.translate_vop3(
+                    *op, *vdst, *sdst, *src0, *src1, *src2, *clamp, *omod, *abs, *neg, *op_sel,
+                    *literal,
+                )
+            }
             Rdna2Detail::Vop3P {
                 op,
                 vdst,
@@ -316,6 +308,11 @@ impl IrEmitter {
                     *srsrc, *ssamp,
                 ) {
                     handled
+                } else if let Some(handled) = self.try_translate_tex_bank_heap_mimg(
+                    inst_idx, *op, *dmask, *dim, *a16, *d16, *nsize, *vaddr, nsa_vaddrs, *vdata,
+                    *srsrc, *ssamp,
+                ) {
+                    handled
                 } else {
                     self.translate_mimg(
                         inst_idx, *op, *dmask, *dim, *a16, *d16, *nsize, *vaddr, nsa_vaddrs, *vdata,
@@ -334,10 +331,13 @@ impl IrEmitter {
                 srsrc,
                 soffset,
                 ..
-            } => self.translate_mubuf_or_mtbuf(
-                inst_idx, false, *op, 0, *offset, *offen, *idxen, *glc, *vaddr, *vdata, *srsrc,
-                *soffset,
-            ),
+            } => {
+                self.emit_choice_def_writes(inst_idx);
+                self.translate_mubuf_or_mtbuf(
+                    inst_idx, false, *op, 0, *offset, *offen, *idxen, *glc, *vaddr, *vdata, *srsrc,
+                    *soffset,
+                )
+            }
             Rdna2Detail::Mtbuf {
                 op,
                 format,
@@ -370,7 +370,7 @@ impl IrEmitter {
                 done,
                 vm,
                 vsrc,
-            } => self.translate_exp(*target, *en, *compr, *done, *vm, *vsrc),
+            } => self.translate_exp(inst_idx, *target, *en, *compr, *done, *vm, *vsrc),
             Rdna2Detail::Flat {
                 seg,
                 op,
@@ -985,16 +985,10 @@ impl IrEmitter {
                     continuing: naga::Block::new(),
                     break_if: None,
                 });
-                // WGSL §15.1 / §16.4 (Tint + Naga): in Compute/Mesh, `CF_after` of a return-free
-                // `loop` reconverges and inherits `CF_start` uniformity (matching
-                // `wave_emul::ir_analysis::BarrierWalker`), so downstream top-level `pg6_wave_lds`
-                // DPP/permlane/readlane reductions and cross-warp LDS barriers stay valid. Any
-                // nested `return` (or fragment `discard`) already sets `cf_nonuniform_return`.
-                // In Fragment, keep conservatively marking post-loop CF non-uniform so implicit-
-                // derivative `textureSample` / `textureSampleBias` lower to `textureSampleLevel`.
-                if self.stage == ShaderStage::Fragment {
-                    self.cf_nonuniform_return = true;
-                }
+                // WGSL §15.1 / §16.4 (Tint + Naga): `CF_after` of a return-free `loop` reconverges
+                // and inherits `CF_start` uniformity (matching `wave_emul::ir_analysis::BarrierWalker`).
+                // Any nested `return` already sets `cf_nonuniform_return` for Compute/Mesh barriers;
+                // Fragment modules emit `diagnostic(off, derivative_uniformity);`.
             }
             StructuredNode::Breakable { body } => {
                 // Runs once from entry; afterwards only facts the body cannot change survive
@@ -1045,12 +1039,7 @@ impl IrEmitter {
                         continuing: naga::Block::new(),
                         break_if: None,
                     });
-                    // Like `StructuredNode::Loop`, a `Breakable` lowered as `Statement::Loop`
-                    // reconverges in Compute/Mesh unless a nested `return` set
-                    // `cf_nonuniform_return`; stay conservative for Fragment implicit derivatives.
-                    if self.stage == ShaderStage::Fragment {
-                        self.cf_nonuniform_return = true;
-                    }
+                    // Like `StructuredNode::Loop`, a return-free `Breakable` reconverges cleanly.
                 }
             }
             StructuredNode::SetSel(v) => {
@@ -1125,11 +1114,7 @@ impl IrEmitter {
                     exec_cfg,
                     exec_state,
                 );
-                // Like `StructuredNode::Loop`, a return-free `Dispatch` loop reconverges in
-                // Compute/Mesh; stay conservative for Fragment implicit derivatives.
-                if self.stage == ShaderStage::Fragment {
-                    self.cf_nonuniform_return = true;
-                }
+                // Like `StructuredNode::Loop`, a return-free `Dispatch` loop reconverges cleanly.
             }
         }
     }

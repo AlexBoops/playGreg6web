@@ -1363,7 +1363,7 @@ pub(super) fn pack_over_limit_readonly_buffers(
             let binfo = &bindings[b_idx];
             match var.space {
                 AddressSpace::Uniform if binfo.kind == "uniform" => {
-                    if matches!(binfo.source, Some(WgslBindingSource::RootConstants { .. })) {
+                    if matches!(binfo.source, Some(WgslBindingSource::RootConstants { .. } | WgslBindingSource::SbufStrideTable)) {
                         continue;
                     }
                     let Some(vec4_cnt) = is_rdna2_cbv_vec4_u32_struct(module, var.ty) else {
@@ -1386,7 +1386,7 @@ pub(super) fn pack_over_limit_readonly_buffers(
                 AddressSpace::Storage { access }
                     if access == StorageAccess::LOAD && binfo.kind == "read-only-storage" =>
                 {
-                    if matches!(binfo.source, Some(WgslBindingSource::CubeArrayLut)) {
+                    if matches!(binfo.source, Some(WgslBindingSource::CubeArrayLut | WgslBindingSource::TexBankLut(_))) {
                         continue;
                     }
                     let (shape, min_bytes) =

@@ -1,5 +1,6 @@
 // NativeExecutor::Impl translation unit: native_exec_pass_encode.cpp
 #include "gpu/native_exec/native_executor_encoder.h"
+#include "gpu/native_exec/alias_scratch_content_cache.h"
 #include "gpu/native_exec/cube_array_pack.h"
 
 namespace playgta6::gpu::native_exec {
@@ -85,7 +86,7 @@ void NativeExecutor::Impl::begin_explicit_pass(Encoder& e, const BeginPassCmd& b
             reals[i] = &t;
         }
     }
-    std::optional<AttachmentProxyPlan> proxy_plan = plan_attachment_proxies(plan, sizes, b.ds_size, proxyable);
+    std::optional<AttachmentProxyPlan> proxy_plan = plan_attachment_proxies(plan, sizes, b.ds_size, proxyable, ds_proxyable(b));
     const uint32_t dropped = proxy_plan ? 0 : drop_mismatched_colors(plan, sizes, b.ds_size);
     // sanitizeRenderPassAttachments reference size: first color with a known size, else depth.
     AttachmentSize ref{};
@@ -93,7 +94,7 @@ void NativeExecutor::Impl::begin_explicit_pass(Encoder& e, const BeginPassCmd& b
         if (b.colors[i].texture_id != 0 && sizes[i].known()) { ref = sizes[i]; break; }
     if (!ref.known() && b.has_ds) ref = b.ds_size;
     if (proxy_plan) ref = proxy_plan->pass;
-    bool drop_ds = b.has_ds && ref.known() && b.ds_size.known() && !(b.ds_size == ref);
+    bool drop_ds = b.has_ds && ref.known() && b.ds_size.known() && !(b.ds_size == ref) && !(proxy_plan && proxy_plan->proxy_ds);
     if ((dropped || drop_ds || proxy_plan) && attachment_size_notes < 6) {
         ++attachment_size_notes;
         std::string m = "[native_exec] render pass attachments of different sizes (";
@@ -161,7 +162,7 @@ void NativeExecutor::Impl::begin_explicit_pass(Encoder& e, const BeginPassCmd& b
         auto sop = [](uint8_t v) {
             return v == 1 ? wgpu::StoreOp::Store : v == 2 ? wgpu::StoreOp::Discard : wgpu::StoreOp::Undefined;
         };
-        ds.view = b.ds_view;
+        ds.view = (proxy_plan && proxy_plan->proxy_ds) ? setup_depth_proxy(e, b, *proxy_plan) : b.ds_view;
         if (d.depth_load_op != 0 && !d.depth_read_only) {
             ds.depthLoadOp = lop(d.depth_load_op);
             ds.depthStoreOp = sop(d.depth_store_op);
@@ -228,7 +229,8 @@ wgpu::Texture NativeExecutor::Impl::attachment_proxy(uint8_t format, uint8_t vie
     if (att_proxies.size() >= 64) att_proxies.clear();
     const wgpu::TextureFormat vf = wgpu_format(view_format ? view_format : format);
     wgpu::TextureDescriptor td{};
-    td.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst;
+    td.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst |
+               (format_is_depth(format) ? wgpu::TextureUsage::TextureBinding : wgpu::TextureUsage::None);
     td.dimension = wgpu::TextureDimension::e2D;
     td.size = {size.width, size.height, 1};
     td.format = wgpu_format(format);
@@ -268,17 +270,26 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
         e.had_explicit_compute = false;
         e.compute_valid = false;
     } else if (const auto* sp = std::get_if<SetPipelineCmd>(&cmd)) {
-        // A pipeline still waiting for its shaders is built first (within the budget): the remap
-        // state below reads what the build decides.
-        if (auto dit = render_pipelines.find(sp->id); dit != render_pipelines.end()) settle_budgeted(dit->second);
+        auto it = render_pipelines.find(sp->id);
+        if (it != render_pipelines.end() && it->second.deferred) {
+            settle_budgeted(it->second);
+            it = render_pipelines.find(sp->id);
+        }
         remap_set_render_pipeline(sp->id);
         e.ensure_render();
         e.active_pipeline = sp->id;
         e.dirty_binds |= e.drop_applied;
         e.had_explicit_compute = false;
         e.compute_valid = false;
-        auto it = render_pipelines.find(sp->id);
-        const wgpu::RenderPipeline* plp = it != render_pipelines.end() ? resolve_budgeted(it->second) : &sp->at_packet;
+        const wgpu::RenderPipeline* plp = &sp->at_packet;
+        if (it != render_pipelines.end()) {
+            if (!it->second.pending && !it->second.failed) {
+                note_pipe_use(it->second);
+                plp = &it->second.pipeline;
+            } else {
+                plp = resolve_budgeted(it->second);
+            }
+        }
         e.variant_blocked = false;
         if (plp && *plp && it != render_pipelines.end() && e.pass_fmt.known) {
             // The pipeline must have the attachment state of the pass it is drawn into.
@@ -328,6 +339,7 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
     } else if (const auto* d = std::get_if<DrawCmd>(&cmd)) {
         e.had_explicit_compute = false;
         e.compute_valid = false;
+        if (e.keep_kind == 1) e.ensure_render();
         remap_before_draw(e);
         if (draw_ready(e)) {
             occ_before_draw(e);
@@ -348,6 +360,7 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
     } else if (const auto* di = std::get_if<DrawIndexedCmd>(&cmd)) {
         e.had_explicit_compute = false;
         e.compute_valid = false;
+        if (e.keep_kind == 1) e.ensure_render();
         remap_before_draw(e);
         if (draw_ready(e)) {
             occ_before_draw(e);
@@ -392,31 +405,47 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
             if (!options.dump_targets_at.empty()) dump_note_work(e, true);
             alias_post_dispatch(e);
             spill_isolate_after(e);
-        } else if (draw_ready(e)) {
-            occ_before_draw(e);
-            const int probe = options.dump_targets_at.empty() ? -1 : probe_begin(e);
-            const auto draw = [&] {
-                if (in->kind == 1) e.rpass.DrawIndexedIndirect(it->second.buffer, in->offset);
-                else e.rpass.DrawIndirect(it->second.buffer, in->offset);
-            };
-            draw();
-            if (probe >= 0) probe_end(e, probe, draw);
-            if (!options.dump_inputs.empty())
-                inputs_note(e, in->kind == 1 ? "indexed-indirect" : "indirect", 0, 0, 0, 0, 0, &it->second.buffer,
-                            in->offset);
-            ++stats.draws;
-            note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, false);
-            if (!options.dump_targets_at.empty()) dump_note_work(e, false, in->kind == 1 ? "indexed-indirect" : "indirect");
-            ++sub_indirect;
+        } else {
+            e.had_explicit_compute = false;
+            e.compute_valid = false;
+            if (e.keep_kind == 1) e.ensure_render();
+            remap_before_draw(e);
+            if (draw_ready(e)) {
+                occ_before_draw(e);
+                const int probe = options.dump_targets_at.empty() ? -1 : probe_begin(e);
+                const auto draw = [&] {
+                    if (in->kind == 1) e.rpass.DrawIndexedIndirect(it->second.buffer, in->offset);
+                    else e.rpass.DrawIndirect(it->second.buffer, in->offset);
+                };
+                draw();
+                if (probe >= 0) probe_end(e, probe, draw);
+                if (!options.dump_inputs.empty())
+                    inputs_note(e, in->kind == 1 ? "indexed-indirect" : "indirect", 0, 0, 0, 0, 0, &it->second.buffer,
+                                in->offset);
+                ++stats.draws;
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, false);
+                if (!options.dump_targets_at.empty()) dump_note_work(e, false, in->kind == 1 ? "indexed-indirect" : "indirect");
+                ++sub_indirect;
+            }
         }
     } else if (const auto* sc = std::get_if<SetComputePipelineCmd>(&cmd)) {
-        if (auto dit = compute_pipelines.find(sc->id); dit != compute_pipelines.end()) settle_budgeted(dit->second);
+        auto it = compute_pipelines.find(sc->id);
+        if (it != compute_pipelines.end() && it->second.deferred) {
+            settle_budgeted(it->second);
+            it = compute_pipelines.find(sc->id);
+        }
         remap_set_compute_pipeline(sc->id);
         e.ensure_compute();
+        const bool pipe_changed = !e.active_compute || *e.active_compute != sc->id;
         e.active_compute = sc->id;
         e.dirty_binds |= e.drop_applied;
+        if (pipe_changed && e.want_mask) {
+            bool any_w = false;
+            for (uint32_t g = 0; g < Encoder::kBindSlots; ++g)
+                if ((e.want_mask >> g & 1u) && e.want[g].usage && e.want[g].usage->m.any_writable) { any_w = true; break; }
+            if (any_w) e.dirty_binds |= e.want_mask;
+        }
         e.had_explicit_compute = true;
-        auto it = compute_pipelines.find(sc->id);
         e.compute_valid = it != compute_pipelines.end();
         e.compute_pending_hash = 0;
         e.compute_pending = false;
@@ -428,7 +457,14 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
                 e.compute_quarantined_hash = qh->second;
         }
         if (e.compute_valid) {
-            if (const wgpu::ComputePipeline* cp = resolve_budgeted(it->second)) {
+            const wgpu::ComputePipeline* cp = nullptr;
+            if (!it->second.pending && !it->second.failed) {
+                note_pipe_use(it->second);
+                cp = &it->second.pipeline;
+            } else {
+                cp = resolve_budgeted(it->second);
+            }
+            if (cp) {
                 e.set_compute_pipeline(*cp);
                 e.cur_cpipe = *cp;
             } else {
@@ -483,31 +519,31 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
         alias_post_dispatch(e);
         spill_isolate_after(e);
     } else if (const auto* vp = std::get_if<ViewportCmd>(&cmd)) {
-        if (!e.rpass) return;
+        if (!e.rpass && e.keep_kind != 1) return;
         const auto ts = e.target_size();
         const Viewport c = clamp_viewport_to_target(vp->vp, ts ? ts->width : 0, ts ? ts->height : 0);
         const std::array<float, 6> v{static_cast<float>(c.x), static_cast<float>(c.y), static_cast<float>(c.width),
                                      static_cast<float>(c.height), static_cast<float>(c.min_depth),
                                      static_cast<float>(c.max_depth)};
-        e.set_viewport(v[0], v[1], v[2], v[3], v[4], v[5]);
+        if (e.rpass) e.set_viewport(v[0], v[1], v[2], v[3], v[4], v[5]);
         e.viewport = v;
     } else if (const auto* sr = std::get_if<ScissorCmd>(&cmd)) {
-        if (!e.rpass) return;
+        if (!e.rpass && e.keep_kind != 1) return;
         const auto ts = e.target_size();
         const Rect c = clamp_scissor_to_target(sr->x, sr->y, sr->w, sr->h, ts ? ts->width : 0, ts ? ts->height : 0);
         std::array<uint32_t, 4> r{static_cast<uint32_t>(c.x), static_cast<uint32_t>(c.y),
                                   static_cast<uint32_t>(c.width), static_cast<uint32_t>(c.height)};
         if (e.render_area) r = clamp_to_area(r, *e.render_area);
-        e.set_scissor_rect(r[0], r[1], r[2], r[3]);
+        if (e.rpass) e.set_scissor_rect(r[0], r[1], r[2], r[3]);
         e.scissor = r;
     } else if (const auto* bc = std::get_if<BlendConstantCmd>(&cmd)) {
-        if (!e.rpass) return;
+        if (!e.rpass && e.keep_kind != 1) return;
         const wgpu::Color color{bc->r, bc->g, bc->b, bc->a};
-        e.set_blend_constant(color);
+        if (e.rpass) e.set_blend_constant(color);
         e.blend = color;
     } else if (const auto* st = std::get_if<StencilRefCmd>(&cmd)) {
-        if (!e.rpass) return;
-        e.set_stencil_reference(st->ref);
+        if (!e.rpass && e.keep_kind != 1) return;
+        if (e.rpass) e.set_stencil_reference(st->ref);
         e.stencil_ref = st->ref;
     } else if (const auto* bg = std::get_if<SetBindGroup2Cmd>(&cmd)) {
         if (bg->invalid) {  // Dawn rejected the group: never encoded (not even through the remap)
@@ -525,12 +561,20 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
                 else e.sample_type_binds &= ~(1u << bg->group);
             }
         }
+        if (e.keep_kind && !e.rpass && !e.cpass &&
+            (bg->group >= Encoder::kBindSlots ||
+             (bg->group == 0 &&
+              ((remap.mode == 1 && remap.render_auto) || (remap.mode == 2 && remap.compute_auto))))) {
+            if (e.keep_kind == 1) e.ensure_render();
+            else if (e.keep_kind == 2) e.ensure_compute();
+        }
         if (bg->group == 0 && remap_set_group0(e, *bg)) return;  // layout:'auto' remap
-        if (!e.rpass && !e.cpass) return;  // `if (!ctl.pass) return`
+        if (!e.rpass && !e.cpass && !e.keep_kind) return;  // `if (!ctl.pass) return`
         if (!bg->bind_group) {  // a group of an over-limit layout: only a fitted pipeline can use it (remap)
             ++stats.over_limit_binds_skipped;
             return;
         }
+        if (stats.v1_bind_groups > 0) alias_scratch_contents_for(this).mark_tracked_bg(bg->bind_group.Get());
         e.bind(bg->group, bg->bind_group, bg->offsets, bg->usage);
         if (bg->group == 0) e.group0_bound = true;
         if (bg->group < 8) e.bound_groups |= static_cast<uint8_t>(1u << bg->group);
@@ -559,6 +603,7 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
             return;
         }
         if (b1->group < 32) e.invalid_binds &= ~(1u << b1->group);
+        alias_scratch_contents_for(this).mark_untracked_bg(bg.Get());
         e.bind(b1->group, bg, {}, nullptr);
         if (b1->group == 0) e.group0_bound = true;
         if (b1->group < 8) e.bound_groups |= static_cast<uint8_t>(1u << b1->group);
@@ -578,11 +623,21 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
         e.end_for_copy();
         HelperCopyScope timed(*this, e, d3d12_guest::GpuHelper::TitleCopy);
         record_buffer_copy(e.enc, *cb);
+        if (cb->dst.buffer) {
+            e.note_write(cb->dst.buffer.Get(), cb->copy.dst_offset, cb->copy.size);
+            alias_scratch_contents_for(this).write_tracker().note_write(cb->dst.buffer.Get(), cb->copy.dst_offset,
+                                                                        cb->copy.size);
+        }
     } else if (const auto* qc = std::get_if<QueryCmd>(&cmd)) {
         run_query(e, *qc);
     } else if (const auto* rq = std::get_if<ResolveQueryCmd>(&cmd)) {
         e.end_active();
         resolve_query(e, *rq);
+        if (rq->dst) {
+            e.note_write(rq->dst.Get(), rq->r.dst_offset, uint64_t{rq->r.count} * 8);
+            alias_scratch_contents_for(this).write_tracker().note_write(rq->dst.Get(), rq->r.dst_offset,
+                                                                        uint64_t{rq->r.count} * 8);
+        }
     }
 }
 
@@ -1048,6 +1103,7 @@ bool NativeExecutor::Impl::dispatch_needs_stale_twin_refresh(const Encoder& e) c
 }
 
 bool NativeExecutor::Impl::prepare_dispatch(Encoder& e) {
+    if (e.keep_kind == 2) e.ensure_compute();
     remap_before_dispatch(e);
     if (invalid_binds_block(e, true)) return false;
     // Guard against a stale group-0 bind group whose BGL differs from the compute pipeline's
@@ -1074,7 +1130,7 @@ bool NativeExecutor::Impl::prepare_dispatch(Encoder& e) {
     time_split_before(e, true);
     restore_compute_pipeline(e);
     bind_compute_fit_dummies(e);
-    if (!flush_binds(e)) {
+    if (!flush_binds_impl(e)) {
         ++stats.dispatches_skipped;
         return false;
     }
@@ -1083,6 +1139,7 @@ bool NativeExecutor::Impl::prepare_dispatch(Encoder& e) {
         alias_post_dispatch(e);
         return false;
     }
+    note_bound_writes(e);
     return true;
 }
 
@@ -1145,72 +1202,7 @@ void NativeExecutor::Impl::compute_pass_split_before(Encoder& e) {
     e.resume_compute(true, e.cpass_key);
 }
 
-// spill_isolate (#3380): the dispatches of spill-heavy compute pipelines get compute passes and, with Submit,
-// command lists of their own: the work before a run of them is ended and submitted (spill_isolate_before),
-// and so is the run right after its last dispatch (spill_isolate_after). A run is the spill-heavy dispatches
-// that follow each other in the pass commands with only state changes between them (spill_next_heavy), so
-// they share one command list. The new pass continues with the same state, like compute_pass_split_before.
-void NativeExecutor::Impl::spill_isolate_split(Encoder& e) {
-    e.splitting_compute = true;
-    e.end_segment();
-    e.splitting_compute = false;
-    if (spill_isolate == SpillIsolate::Submit) e.submit_now();
-    e.resume_compute(true, e.cpass_key);
-    e.spill_fresh = true;
-}
-
-static bool spill_heavy_bound(const std::unordered_map<uint32_t, ComputePipelineEntry>& pipes, const std::optional<uint32_t>& id) {
-    if (!id) return false;
-    auto it = pipes.find(*id);
-    return it != pipes.end() && it->second.spill_heavy;
-}
-
-// Whether the next work after the command at e.idx (skipping state changes) is a dispatch of a spill-heavy pipeline.
-bool NativeExecutor::Impl::spill_next_heavy(const Encoder& e) const {
-    if (!e.cmds) return false;
-    std::optional<uint32_t> pipe = e.active_compute;
-    const std::vector<PassCmd>& cmds = *e.cmds;
-    const size_t end = std::min(cmds.size(), e.idx + 65);
-    for (size_t i = e.idx + 1; i < end; ++i) {
-        const PassCmd& c = cmds[i];
-        if (const auto* sc = std::get_if<SetComputePipelineCmd>(&c)) pipe = sc->id;
-        else if (std::holds_alternative<DispatchCmd>(c)) return spill_heavy_bound(compute_pipelines, pipe);
-        else if (const auto* in = std::get_if<IndirectCmd>(&c)) return in->kind == 2 && spill_heavy_bound(compute_pipelines, pipe);
-        else if (!std::holds_alternative<SetBindGroup2Cmd>(c) && !std::holds_alternative<SetBindGroup1Cmd>(c)) return false;
-    }
-    return false;
-}
-
-void NativeExecutor::Impl::spill_isolate_before(Encoder& e) {
-    if (spill_isolate == SpillIsolate::Off || !e.cpass) return;
-    const bool heavy = spill_heavy_bound(compute_pipelines, e.active_compute);
-    if (heavy && !e.spill_fresh && !e.spill_heavy_run) spill_isolate_split(e);
-    e.spill_fresh = e.spill_heavy_run = false;
-}
-
-void NativeExecutor::Impl::spill_isolate_after(Encoder& e) {
-    if (spill_isolate == SpillIsolate::Off || !spill_heavy_bound(compute_pipelines, e.active_compute)) return;
-    ++stats.spill_isolated_dispatches;
-    if (e.cpass && spill_next_heavy(e)) {
-        e.spill_heavy_run = true;
-        return;
-    }
-    if (e.cpass) spill_isolate_split(e);
-    else if (spill_isolate == SpillIsolate::Submit && !e.rpass) e.submit_now();  // (the pass was ended after it)
-}
-
-void NativeExecutor::Impl::spill_isolate_choose(const AdapterIdentity& a) {
-    spill_isolate = a.backend == "d3d12" && a.vendor_id == 0x10de ? SpillIsolate::Submit : SpillIsolate::Off;
-    if (const char* v = std::getenv("PG6_SPILL_ISOLATE")) {
-        const std::string s = v;
-        spill_isolate = s == "pass" ? SpillIsolate::Pass : s == "0" || s == "off" ? SpillIsolate::Off : SpillIsolate::Submit;
-    }
-    if (const char* kb = std::getenv("PG6_SPILL_ISOLATE_KB")) spill_heavy_bytes = std::strtoull(kb, nullptr, 10) * 1024u;
-    if (spill_isolate != SpillIsolate::Off)
-        std::fprintf(stderr, "[native_exec] spill isolate: %s, compute shaders of >= %llu KiB\n",
-                     spill_isolate == SpillIsolate::Submit ? "own submit" : "own pass",
-                     static_cast<unsigned long long>(spill_heavy_bytes / 1024u));
-}
+// spill_isolate_* lives in native_exec_present_readback.cpp (submit-split helpers).
 
 // --gpu-time-per-dispatch: before a dispatch (compute) or a draw (render), ends the open pass and begins a
 // timed one keyed to the shader about to run, so the pass timestamps land on single shaders. The commands and

@@ -2,6 +2,7 @@
 
 #include "gpu/descriptor_words.h"
 #include "gpu/cube_array_heap.h"
+#include "gpu/tex_bank_heap.h"
 #include "gpu/dyn_heap_arena.h"
 #include "gpu/dyn_index_join.h"
 #include "gpu/ro_pack_bridge.h"
@@ -1085,7 +1086,8 @@ struct ParsedSource {
     bool is_null = false;
     size_t member_count = 0;
 
-    bool rt_arena = false; bool ro_pack = false; bool st_spill = false; bool cube_array_lut = false;
+    bool rt_arena = false; bool ro_pack = false; bool st_spill = false; bool cube_array_lut = false; bool sbuf_stride_table = false;
+    bool has_tex_bank_lut = false, has_tex_bank_slot = false, tex_bank_slot_ok = false; uint8_t tex_bank_lut_kind = 0, tex_bank_slot_kind = 0, tex_bank_slot_index = 0;
     uint8_t dyn_heap_part = 0;  // 1 meta, 2 arena, 3 ctx (bindings 24..26); 0 none / unknown
 
     bool has_sampler_heap = false;
@@ -1464,15 +1466,11 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
                 }
                 return true;
             }
-            if (key == "ro_pack" && (seen & (1u << 14)) == 0) {
-                seen |= (1u << 14); if (!rd.read_bool_field(depth + 1, &src->ro_pack)) { *syn = true; return false; } return true;
-            }
-            if (key == "st_spill" && (seen & (1u << 15)) == 0) {
-                seen |= (1u << 15); if (!rd.read_bool_field(depth + 1, &src->st_spill)) { *syn = true; return false; } return true;
-            }
-            if (key == "cube_array_lut" && (seen & (1u << 18)) == 0) {
-                seen |= (1u << 18); if (!rd.read_bool_field(depth + 1, &src->cube_array_lut)) { *syn = true; return false; } return true;
-            }
+            if (key == "ro_pack" && (seen & (1u << 14)) == 0) { seen |= (1u << 14); if (!rd.read_bool_field(depth + 1, &src->ro_pack)) { *syn = true; return false; } return true; }
+            if (key == "st_spill" && (seen & (1u << 15)) == 0) { seen |= (1u << 15); if (!rd.read_bool_field(depth + 1, &src->st_spill)) { *syn = true; return false; } return true; }
+            if (key == "cube_array_lut" && (seen & (1u << 18)) == 0) { seen |= (1u << 18); if (!rd.read_bool_field(depth + 1, &src->cube_array_lut)) { *syn = true; return false; } return true; }
+            if (key == "sbuf_stride_table" && (seen & (1u << 21)) == 0) { seen |= (1u << 21); if (!rd.read_bool_field(depth + 1, &src->sbuf_stride_table)) { *syn = true; return false; } return true; }
+            if (tex_bank_heap::try_parse_source_key(rd, depth, key, seen, scratch, *src, syn)) return !*syn;
             if (key == "sampler_heap" && (seen & (1u << 6)) == 0) {
                 seen |= (1u << 6);
                 src->has_sampler_heap = true;
@@ -1626,10 +1624,9 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
 }
 
 bool apply_parsed_binding_source(uint32_t version, const ParsedSource& psrc, ReflectedBinding* r, std::string* err) {
-    if (psrc.cube_array_lut) {
-        if (psrc.member_count != 1 || r->kind != ReflectedBindingKind::ReadOnlyStorage) { *err = "cube_array_lut must stand alone on read_only_storage"; return false; }
-        r->source = ReflectedSource::CubeArrayLut; return true;
-    }
+    if (psrc.cube_array_lut) { if (psrc.member_count != 1 || r->kind != ReflectedBindingKind::ReadOnlyStorage) { *err = "cube_array_lut must stand alone on read_only_storage"; return false; } r->source = ReflectedSource::CubeArrayLut; return true; }
+    if (psrc.sbuf_stride_table) { if (psrc.member_count != 1 || r->kind != ReflectedBindingKind::Uniform) { *err = "sbuf_stride_table must stand alone on uniform"; return false; } r->source = ReflectedSource::SbufStrideTable; return true; }
+    if (const int tb = tex_bank_heap::try_apply_parsed_source(psrc, r, err, ReflectedSource::TexBankLut, ReflectedSource::TexBankSlot, ReflectedBindingKind::ReadOnlyStorage); tb != 0) return tb > 0;
     if (psrc.has_index_chain) {  // a dynamic_offset_unbounded texture / sampler with its index chain
         if (version < kStageReflectionVersionUnresolved || psrc.member_count != 1 ||
             (r->kind != ReflectedBindingKind::Texture && r->kind != ReflectedBindingKind::Sampler &&
@@ -2351,9 +2348,9 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
                             }
                         }
                     }
-                    out->has_st_spill = true;
-                    return true;
+                    out->has_st_spill = true; return true;
                 }
+                if (key == "sbuf_strides" && (seen & (1u << 11)) == 0) { seen |= (1u << 11); sbuf_stride::Table tbl{}; if (!sbuf_stride::parse_stage_sbuf_strides_json(rd, depth + 1, &tbl, set_err, syn)) return false; if (!tbl.entries.empty()) out->set_sbuf_strides(std::move(tbl)); return true; }
                 if (key == "address_sources" && (seen & (1u << 3)) == 0) {
                     seen |= (1u << 3);
                     rd.skip_ws();
@@ -3049,6 +3046,7 @@ std::string binding_key(const ReflectedBinding& b) {
                  " heap[(" + base_str + " + lane)" + heap_scale_str(b) + "] x " + std::to_string(b.lane_max_count());
             break;
         }
+        case ReflectedSource::CubeArrayLut: k += " <- cube_array_lut"; break; case ReflectedSource::TexBankLut: k += " <- tex_bank_lut"; break; case ReflectedSource::TexBankSlot: k += " <- tex_bank_slot"; break;
         case ReflectedSource::Unresolved:
             k += " <- unresolved";
             if (const std::string_view reason = b.unresolved_reason(); !reason.empty()) {
@@ -3527,7 +3525,8 @@ bool join_single_cbv_ref(const d3d::RootSignatureDesc& rs, bool compute, Reflect
     };
     switch (cbv) {
         case ReflectedCbv::RootDescriptor:
-            if (p.parameter_type == d3d::RootParameterType::Cbv) {
+            if (p.parameter_type == d3d::RootParameterType::Cbv ||
+                p.parameter_type == d3d::RootParameterType::Srv || p.parameter_type == d3d::RootParameterType::Uav) {
                 *from = d3d::HeapIndexSource::CbRootDescriptor;
             } else if (p.parameter_type == d3d::RootParameterType::DescriptorTable && !is_sampler_table()) {
                 const uint32_t table_off = root_table_offset_given ? table_byte_offset : 0u;
@@ -3728,8 +3727,13 @@ ShiftedBaseCandidates collect_shifted_user_data_bases(const d3d::RootSignatureDe
                 min_sgpr = std::min(min_sgpr, ext != nullptr ? ext->heap_index_sgpr : 0u);
                 break;
             case ReflectedSource::StaticSampler:
-            case ReflectedSource::InlineSampler:
+            case ReflectedSource::InlineSampler: case ReflectedSource::CubeArrayLut: case ReflectedSource::TexBankLut: case ReflectedSource::TexBankSlot:
+                break;
             case ReflectedSource::Unresolved:
+                if (const dyn_index::ReflectedChain* ch = dyn_index::reflected_chain(b.index_chain()); ch != nullptr) {
+                    for (const dyn_index::Insn& in : ch->program.insns) if (in.op == dyn_index::Op::Sgpr) min_sgpr = std::min(min_sgpr, in.arg);
+                    for (const dyn_index::ReflectedCbvRef& c : ch->cbvs) min_sgpr = std::min(min_sgpr, c.user_sgpr);
+                }
                 break;
         }
     };
@@ -4109,9 +4113,12 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                     is_unresolved = false;
                 }
             }
-        } else if (b.source == ReflectedSource::CubeArrayLut) {
-            if (b.kind != ReflectedBindingKind::ReadOnlyStorage) { fail(b, "cube_array_lut must be read_only_storage"); continue; }
+        } else if (b.source == ReflectedSource::CubeArrayLut || b.source == ReflectedSource::TexBankLut) {
+            if (b.kind != ReflectedBindingKind::ReadOnlyStorage) { fail(b, "bank lut must be read_only_storage"); continue; }
             cls = d3d::DescriptorRangeType::Srv; reg = space = d3d::kNoIndex; lb.join.cube_array_lut = true;
+        } else if (b.source == ReflectedSource::TexBankSlot) {
+            cls = (b.kind == ReflectedBindingKind::Sampler || b.kind == ReflectedBindingKind::ComparisonSampler) ? d3d::DescriptorRangeType::Sampler : d3d::DescriptorRangeType::Srv; reg = space = d3d::kNoIndex; lb.join.cube_array_lut = true;
+        } else if (b.source == ReflectedSource::SbufStrideTable) { if (b.kind != ReflectedBindingKind::Uniform) { fail(b, "sbuf_stride_table must be uniform"); continue; } cls = d3d::DescriptorRangeType::Cbv; reg = space = d3d::kNoIndex; lb.join.sbuf_stride_table = true;
         } else if (b.source == ReflectedSource::StaticSampler) {
             cls = d3d::DescriptorRangeType::Sampler;
             const d3d::StaticSamplerDesc* ss = d3d::pick_static_sampler(
@@ -4292,7 +4299,7 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                 case ReflectedSource::SamplerHeap:
                 case ReflectedSource::ResourceHeap:
                 case ReflectedSource::InlineSampler:
-                case ReflectedSource::CubeArrayLut:
+                case ReflectedSource::CubeArrayLut: case ReflectedSource::SbufStrideTable: case ReflectedSource::TexBankLut: case ReflectedSource::TexBankSlot:
                 case ReflectedSource::CbvIndexedSamplerHeap:
                 case ReflectedSource::CbvIndexedResourceHeap:
                 case ReflectedSource::LaneIndexedSamplerHeap:
@@ -4363,6 +4370,8 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                 lb.entry.binding_type = static_cast<uint8_t>(GpuSamplerBindingType::Comparison);
                 break;
         }
+        if (b.source == ReflectedSource::TexBankLut) lb.entry.storage_format = tex_bank_heap::lut_tag_for_kind(static_cast<tex_bank_heap::BankKind>(b.tex_bank_kind()));
+        else if (b.source == ReflectedSource::TexBankSlot) lb.entry.storage_format = tex_bank_heap::encode_slot_tag(b.tex_bank_slot());
         out_bindings->push_back(StageJoinedBinding{{b.group, b.binding},
                                                    &b,
                                                    lb,
@@ -4437,8 +4446,7 @@ size_t shift_legacy_fragment_bindings(StageReflectionIndex* index, uint32_t shif
                 b.binding = static_cast<uint16_t>(b.binding + shift);
             }
         }
-        r.group0_binding_shift = static_cast<uint16_t>(shift);  // < kMaxGroup0Binding
-        ++shifted;
+        r.group0_binding_shift = static_cast<uint16_t>(shift); r.sbuf_stride_pool_id_ = static_cast<uint16_t>(sbuf_stride::shift_stage_table_bindings(r.sbuf_stride_pool_id_, shift)); ++shifted;
     }
     return shifted;
 }
@@ -4620,7 +4628,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                         break;
                     case ReflectedSource::StaticSampler:
                     case ReflectedSource::InlineSampler:
-                case ReflectedSource::CubeArrayLut:
+                case ReflectedSource::CubeArrayLut: case ReflectedSource::SbufStrideTable: case ReflectedSource::TexBankLut: case ReflectedSource::TexBankSlot:
                     case ReflectedSource::Unresolved:
                         break;
                 }
@@ -4940,9 +4948,8 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
             ++implicit_heap;
         }
     }
-    if (layout.groups.empty()) {
-        layout.groups.resize(1);  // stages that bind nothing still get one (empty) group
-    }
+    if (layout.groups.empty()) { layout.groups.resize(1); }
+    for (const ReflectedStageRef& st : stages) { if (st.reflection != nullptr) { if (const sbuf_stride::Table* tbl = st.reflection->sbuf_strides()) { layout.groups[0].sbuf_stride_tables.push_back(*tbl); } } }
     if (rt_arena) {
         if (layout.groups.size() > rt_arena::kBindGroup) {
             *report += "rt_arena stage: the runtime owns group 3, the stage joined " +
@@ -5095,7 +5102,8 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
 }
 
 bool join_vertex_inputs(const StageReflection& vs, const pso::D3D12InputElementDesc* elements, uint32_t count,
-                        std::vector<pso::VertexInputFetch>* out, std::string* report, JoinStats* stats) {
+                        std::vector<pso::VertexInputFetch>* out, std::string* report, JoinStats* stats,
+                        const ReflectedInputSemantic* vs_semantics, uint32_t vs_semantic_count) {
     struct Element {
         uint32_t element_index;
         uint32_t slot, offset, size;
@@ -5131,11 +5139,7 @@ bool join_vertex_inputs(const StageReflection& vs, const pso::D3D12InputElementD
             continue;
         }
         const Element el{i, e.InputSlot, offset, vf.byte_size, vf.format, e.SemanticName, e.SemanticIndex};
-        if (use_stack) {
-            placed_stack[placed_count++] = el;
-        } else {
-            placed_heap.push_back(el);
-        }
+        if (use_stack) { placed_stack[placed_count++] = el; } else { placed_heap.push_back(el); }
     }
     const Element* const placed_data = use_stack ? placed_stack : placed_heap.data();
     const size_t placed_size = use_stack ? placed_count : placed_heap.size();
@@ -5152,24 +5156,20 @@ bool join_vertex_inputs(const StageReflection& vs, const pso::D3D12InputElementD
         };
         const Element* hit = nullptr;
         if (in.positional) {
+            const bool by_sem = vs_semantics != nullptr && in.location < vs_semantic_count;
             for (size_t pi = 0; pi < placed_size; ++pi) {
                 const Element& el = placed_data[pi];
-                if (el.element_index == in.location) {
-                    hit = &el;
-                    break;
-                }
+                const bool match = by_sem
+                    ? (el.index == vs_semantics[in.location].index && match_input_semantic_name(el.name, vs_semantics[in.location].name))
+                    : (el.element_index == in.location);
+                if (match) { hit = &el; break; }
             }
         } else {
             for (size_t pi = 0; pi < placed_size; ++pi) {
                 const Element& el = placed_data[pi];
                 if (el.slot == in.vb_slot && in.byte_offset >= el.offset && in.byte_offset < el.offset + el.size) {
-                    if (el.offset == in.byte_offset) {
-                        hit = &el;
-                        break;
-                    }
-                    if (hit == nullptr) {
-                        hit = &el;
-                    }
+                    if (el.offset == in.byte_offset) { hit = &el; break; }
+                    if (hit == nullptr) { hit = &el; }
                 }
             }
         }

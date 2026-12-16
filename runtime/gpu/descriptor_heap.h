@@ -384,7 +384,7 @@ struct ViewDescriptor {
     uint16_t mip_levels = 0;
     uint32_t first_array_slice = 0;
     uint32_t array_size = 0;
-    uint32_t plane_slice = 0;
+    union { uint32_t plane_slice = 0; uint32_t hw_vsharp_stride; };  // texture plane_slice OR V#.STRIDE (bit31=valid)
     float min_lod_clamp = 0.0f;
 };
 static_assert(sizeof(ViewDescriptor) == 64, "ViewDescriptor must stay 64 bytes");
@@ -1049,7 +1049,7 @@ struct ShaderBinding {
     // ROADMAP N2 (#3380): a raw root SRV the stage reads past the view's word phase, carried in the
     // low 6 bits of the bound word count (mesh_output.root_len_phase, bridge::root_phase_view_size).
     bool root_len_phase = false;
-    bool cube_array_lut = false;  // runtime-supplied CubeArrayPack LUT (not an unresolved binding)
+    bool cube_array_lut = false; bool sbuf_stride_table = false;  // runtime-supplied LUT / pg6_sbuf_strides
     SamplerDesc sampler{};
 };
 
@@ -1082,7 +1082,7 @@ inline bool same_join(const ShaderBinding& a, const ShaderBinding& b) noexcept {
            a.table_slot == b.table_slot && a.inline_sampler == b.inline_sampler &&
            a.unresolved_reason == b.unresolved_reason && a.index_chain == b.index_chain &&
            std::memcmp(&a.sampler, &b.sampler, sizeof(a.sampler)) == 0 && a.root_len_phase == b.root_len_phase &&
-           a.cube_array_lut == b.cube_array_lut;
+           a.cube_array_lut == b.cube_array_lut && a.sbuf_stride_table == b.sbuf_stride_table;
 }
 
 enum class PlanSource : uint32_t {
@@ -1093,7 +1093,7 @@ enum class PlanSource : uint32_t {
     StaticSampler = 4,
     HeapIndexed = 5,  // ShaderBinding::heap: root_parameter_index is the constants parameter
     InlineSampler = 6,  // ShaderBinding::inline_sampler: PlanEntry::sampler
-    CubeArrayLut = 7,   // ShaderBinding::cube_array_lut: executor binds CubeArrayPack LUT buffer
+    CubeArrayLut = 7, SbufStrideTable = 8,  // runtime-supplied LUT / pg6_sbuf_strides uniform table
 };
 
 struct PlanEntry {
@@ -1264,8 +1264,22 @@ public:
     // The view slot `index` holds for a binding of `range` (kind of the binding; resource 0 /
     // address 0 when nothing binds).
     virtual ViewDescriptor view(const DescriptorHeap& heap, uint32_t index, DescriptorRangeType range) const = 0;
+    // Read-only view lookup that never creates/uploads speculative address textures (used by TexBank heap scans).
+    virtual ViewDescriptor view_existing(const DescriptorHeap& heap, uint32_t index, DescriptorRangeType range) const { return view(heap, index, range); }
     // The sampler slot `index` holds; false when none.
     virtual bool sampler(const DescriptorHeap& heap, uint32_t index, SamplerDesc* out) const = 0;
+    // Raw buffer descriptor (GPU VA and byte size; 0 = unbounded) for CPU-side CBV/index-chain
+    // dword reads without GPU uniform relocation or 64 KiB uniform binding clamping.
+    virtual bool buffer_va_and_size(const DescriptorHeap& heap, uint32_t index, uint64_t* gpu_va,
+                                    uint64_t* byte_size) const {
+        const ViewDescriptor v = view(heap, index, DescriptorRangeType::Cbv);
+        if (v.kind != DescriptorKind::Cbv || v.first_element_or_address == 0) {
+            return false;
+        }
+        *gpu_va = v.first_element_or_address;
+        *byte_size = v.num_elements_or_size;
+        return true;
+    }
     // `bytes` bytes of guest memory at GPU address `gpu_address` (constant-buffer contents for
     // CB-indexed heap bindings, HeapIndexSource); false when unreadable. Default: none readable.
     virtual bool read_gpu_memory(uint64_t gpu_address, void* out, size_t bytes) const {

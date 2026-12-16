@@ -24,13 +24,16 @@ mod cube_array_heap;
 mod dpp;
 mod exec_dataflow;
 mod exec_predication;
+mod exp_compr_format;
 mod dyn_heap;
+mod frag_f16_interp;
 mod frag_inputs;
 mod frag_quad_rgb9e5;
 mod index_chain;
 mod ir_helpers;
 mod ir_state;
 mod isa_helpers;
+mod lane_tex_expand;
 mod lds_extended;
 mod mem_buffer_lds;
 mod mem_image_exp;
@@ -45,12 +48,15 @@ mod rodata_pool;
 mod rt_address_sources;
 mod samp_dispatch;
 mod sample_type_infer;
+mod sbuf_idxen_stride;
 mod scalar_root_constants;
 mod sdwa;
 mod shadow_split;
 mod srv_swizzle;
 mod storage_format_infer;
 mod subgroup_exec;
+mod tex_bank_heap;
+mod tex_bank_helpers;
 mod tsharp_dims;
 mod types;
 mod unresolved_reason;
@@ -86,9 +92,15 @@ mod tests_wgsl_parse_errors;
 #[cfg(test)]
 mod tests_index_chain;
 #[cfg(test)]
+mod tests_lane_tex_expand;
+#[cfg(test)]
 mod tests_dyn_heap;
+#[cfg(test)]
+mod tests_mip_deriv_pkrtz;
+#[cfg(test)]
+mod tests_tex_bank_heap;
 
-pub use crate::reflect::{RtAddressSource, RtAddressSourceKind};
+pub use crate::reflect::{RtAddressSource, RtAddressSourceKind, TexBankKind};
 pub use crate::wave_emul::WaveEmulMode;
 
 pub use self::types::{
@@ -107,6 +119,7 @@ pub(crate) use self::types::{
     write_mesh_output_json, write_wgsl_bindings_json, write_wgsl_stage_params_json,
     write_wgsl_vertex_inputs_json,
 };
+pub use self::frag_quad_rgb9e5::TranslateFallbackStats;
 pub use self::dyn_heap::{DYN_HEAP_PRELUDE_WGSL, DYN_HEAP_VERSION, StageDynHeap};
 pub use self::rectlist_expand::expand_rectlist_vertex_shader;
 pub use self::srv_swizzle::{D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, SrvChannel, SrvComponentMapping, SrvSwizzleOverrides};

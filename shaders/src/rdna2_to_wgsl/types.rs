@@ -8,6 +8,7 @@ use crate::binding_pack::BindingPackStats;
 use crate::convert::{ShaderStage, format_shader_hash};
 use crate::ir_opt::IrOptStats;
 use crate::pack::write_json_string;
+use crate::reflect::TexBankKind;
 use crate::wave_emul::WaveEmulMode;
 
 pub use super::dyn_heap::{DynHeapBinding, StageDynHeap};
@@ -811,9 +812,7 @@ pub enum WgslBindingSource {
         cbv_index_offset: CbvDwordSource,
         cbv_index_stride: u32,
     },
-    RoPack,
-    StSpill,
-    CubeArrayLut,
+    RoPack, StSpill, CubeArrayLut, SbufStrideTable, TexBankLut(TexBankKind), TexBankSlot { kind: TexBankKind, slot: u32 },
     /// `{"index_chain": ...}` JSON of a per-draw heap offset chain (`index_chain.rs`, #2419 N4).
     IndexChain(&'static str),
     /// Runtime-owned dynamic descriptor heap view (`@group(3)` bindings 24-26, #2419).
@@ -1139,7 +1138,8 @@ pub(crate) fn write_wgsl_bindings_json(
                 }
                 WgslBindingSource::RoPack => out.push_str("{\"ro_pack\": true}"),
                 WgslBindingSource::StSpill => out.push_str("{\"st_spill\": true}"),
-                WgslBindingSource::CubeArrayLut => out.push_str("{\"cube_array_lut\": true}"),
+                WgslBindingSource::CubeArrayLut => out.push_str("{\"cube_array_lut\": true}"), WgslBindingSource::SbufStrideTable => out.push_str("{\"sbuf_stride_table\": true}"),
+                WgslBindingSource::TexBankLut(k) => k.write_lut_json(out), WgslBindingSource::TexBankSlot { kind, slot } => kind.write_slot_json(slot, out),
                 WgslBindingSource::IndexChain(json) => out.push_str(json),
                 WgslBindingSource::DynHeap(part) => { let _ = write!(out, "{{\"dyn_heap\": \"{}\"}}", part.as_str()); }
             }
@@ -1267,7 +1267,7 @@ pub struct Rdna2WgslOutput {
     /// Optional read-only buffer pack descriptor (`@group(3) @binding(5)` `pg6_ro_pack`).
     pub ro_pack: Option<crate::reflect::StageRoPack>,
     /// Optional storage-texture spill descriptor (`@group(3) @binding(6)` `pg6_st_spill`).
-    pub st_spill: Option<crate::reflect::StageStSpill>,
+    pub st_spill: Option<crate::reflect::StageStSpill>, pub sbuf_strides: Option<crate::reflect::StageSbufStrides>,
     pub dyn_heap: Option<StageDynHeap>, // dynamic descriptor heap view block (`@group(3)` bindings 24-26, #2419)
     pub rt_prelude_version: Option<u32>,
     pub bvh_ops: u32,
@@ -1289,6 +1289,7 @@ pub struct Rdna2WgslOutput {
     /// `s_barrier`s skipped because their control flow is not proven workgroup-uniform
     /// (always 0 with [`Rdna2TranslateOptions::strict_barrier_uniformity`]).
     pub barriers_dropped: usize,
+    pub fallback_stats: super::frag_quad_rgb9e5::TranslateFallbackStats,
 }
 
 impl Rdna2WgslOutput {
@@ -1438,6 +1439,7 @@ impl Rdna2WgslOutput {
                 self.barriers_split, self.barriers_dropped
             );
         }
+        if !self.fallback_stats.is_zero() { self.fallback_stats.write_json(&mut out); }
 
         // binding_summary
         let bs = &self.binding_summary;
@@ -1486,6 +1488,7 @@ impl Rdna2WgslOutput {
 /// Errors produced during RDNA2 -> WGSL translation or Naga verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rdna2TranslateError {
+    InvalidInput(String),
     NagaValidation(String),
     WgslEmit(String),
     WgslParse(String),
@@ -1494,6 +1497,7 @@ pub enum Rdna2TranslateError {
 impl fmt::Display for Rdna2TranslateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidInput(msg) => write!(f, "invalid RDNA2 shader input: {msg}"),
             Self::NagaValidation(msg) => write!(f, "Naga WGSL validation failed: {msg}"),
             Self::WgslEmit(msg) => write!(f, "Naga WGSL emission failed: {msg}"),
             Self::WgslParse(msg) => write!(f, "Naga WGSL parse check failed: {msg}"),

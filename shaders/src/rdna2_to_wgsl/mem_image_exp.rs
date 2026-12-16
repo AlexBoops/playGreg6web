@@ -477,7 +477,7 @@ impl IrEmitter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn unpack_mimg_a16_float_coords(
+    pub(super) fn unpack_mimg_a16_float_coords(
         &mut self,
         dim: u8,
         uv_base: Option<u8>,
@@ -619,7 +619,7 @@ impl IrEmitter {
         self.emit_rdna2_cube_face_vec(face_u, s, t, true)
     }
 
-    fn reconstruct_rdna2_cube_grad(
+    pub(super) fn reconstruct_rdna2_cube_grad(
         &mut self,
         face_u: Handle<Expression>,
         du: Handle<Expression>,
@@ -1442,22 +1442,29 @@ impl IrEmitter {
             self.push_stmt(Statement::Switch { selector, cases });
             self.load_local(res_local)
         } else {
-            let two_way_sample = if !layout.is_load {
+            let (two_way_sample, bounded_sample) = if !layout.is_load {
                 match self.inst_tex_dispatches.get(&inst_idx) {
                     Some(&StorageDispatch::TwoWayChoice { choice_id, keys })
                         if self.choice_sel_locals.get(choice_id).is_some()
                             && self.tex_globals.contains_key(&keys[0])
                             && self.tex_globals.contains_key(&keys[1]) =>
                     {
-                        Some((choice_id, keys))
+                        (Some((choice_id, keys)), None)
                     }
-                    _ => None,
+                    Some(StorageDispatch::BoundedIndexed { choice_id, keys })
+                        if !keys.is_empty()
+                            && self.choice_sel_locals.get(*choice_id).is_some()
+                            && keys.iter().all(|k| self.tex_globals.contains_key(k)) =>
+                    {
+                        (None, Some((*choice_id, keys.clone())))
+                    }
+                    _ => (None, None),
                 }
             } else {
-                None
+                (None, None)
             };
             let is_compare = layout.compare_off.is_some();
-            let single_tex = if two_way_sample.is_none() {
+            let single_tex = if two_way_sample.is_none() && bounded_sample.is_none() {
                 let key = self
                     .inst_tex_keys
                     .get(&inst_idx)
@@ -1813,8 +1820,10 @@ impl IrEmitter {
                 );
             }
 
-            let allow_implicit_deriv =
-                emitter.stage == ShaderStage::Fragment && !emitter.in_nonuniform_cf();
+            // Fragment modules emit `diagnostic(off, derivative_uniformity);`, so implicit-LOD
+            // `textureSample` / `textureSampleBias` / `textureSampleCompare` are valid in ALL
+            // fragment control flow; Vertex and Compute stages must still use explicit level-0.
+            let allow_implicit_deriv = emitter.stage == ShaderStage::Fragment;
             let hw_depth_compare = layout.compare_off.is_some() && tex_is_depth && samp_is_cmp;
 
             if tex_is_depth
@@ -1884,8 +1893,10 @@ impl IrEmitter {
                 let cmp_level = if layout.is_zero_lod
                     || layout.lod_off.is_some()
                     || layout.grad_off.is_some()
-                    || !allow_implicit_deriv
                 {
+                    SampleLevel::Zero
+                } else if !allow_implicit_deriv {
+                    emitter.fallback_stats.sample_lod0_downgrades += 1;
                     SampleLevel::Zero
                 } else {
                     SampleLevel::Auto
@@ -1995,11 +2006,13 @@ impl IrEmitter {
                         });
                         SampleLevel::Bias(clamped_bias)
                     } else {
+                        emitter.fallback_stats.sample_lod0_downgrades += 1;
                         SampleLevel::Exact(emitter.lit_f32(0.0))
                     }
                 } else if allow_implicit_deriv {
                     SampleLevel::Auto
                 } else {
+                    emitter.fallback_stats.sample_lod0_downgrades += 1;
                     SampleLevel::Exact(emitter.lit_f32(0.0))
                 };
 
@@ -2053,6 +2066,7 @@ impl IrEmitter {
                 &layout,
                 is_compare,
                 two_way_sample,
+                bounded_sample.as_ref().map(|(cid, ks)| (*cid, ks.as_slice())),
                 single_tex,
                 two_way_samp,
                 single_samp,
@@ -2136,16 +2150,18 @@ impl IrEmitter {
         compr: bool,
         vsrc: [u8; 4],
         default_w: f32,
+        compr_unpack: MathFunction,
     ) -> [Handle<Expression>; 4] {
         if compr {
-            // GFX10.3 compressed EXP (`compr = 1`): `en[0]` enables both R and G packed as fp16x2
-            // in `vsrc[0]`; `en[2]` enables both B and A packed as fp16x2 in `vsrc[1]`.
+            // GFX10.3 compressed EXP (`compr = 1`): `en[0]` enables both R and G packed in
+            // `vsrc[0]`; `en[2]` enables both B and A packed in `vsrc[1]` (fp16x2 by default, or
+            // snorm16x2 / unorm16x2 when produced by `v_cvt_pknorm_{i16,u16}_f32`).
             // `en[1]` and `en[3]` are ignored by hardware (standard RGBA export uses `en = 0x5`).
             let (c0, c1) = if (en & 0b0001) != 0 {
                 let vf = self.load_vgpr_f32(vsrc[0]);
                 let vu = self.bitcast_f32_to_u32(vf);
                 let lo_vec = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Unpack2x16float,
+                    fun: compr_unpack,
                     arg: vu,
                     arg1: None,
                     arg2: None,
@@ -2168,7 +2184,7 @@ impl IrEmitter {
                 let vf = self.load_vgpr_f32(vsrc[1]);
                 let vu = self.bitcast_f32_to_u32(vf);
                 let hi_vec = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Unpack2x16float,
+                    fun: compr_unpack,
                     arg: vu,
                     arg1: None,
                     arg2: None,
@@ -2218,8 +2234,10 @@ impl IrEmitter {
         compr: bool,
         vsrc: [u8; 4],
         default_w: f32,
+        compr_unpack: MathFunction,
     ) -> Handle<Expression> {
-        let [c0, c1, c2, c3] = self.build_export_components(en, compr, vsrc, default_w);
+        let [c0, c1, c2, c3] =
+            self.build_export_components(en, compr, vsrc, default_w, compr_unpack);
         self.emit_expr(Expression::Compose {
             ty: self.types.vec4_f32_ty,
             components: vec![c0, c1, c2, c3],
@@ -2233,9 +2251,10 @@ impl IrEmitter {
         vsrc: [u8; 4],
         default_w: f32,
         out_ty: MrtOutputType,
+        compr_unpack: MathFunction,
     ) -> Handle<Expression> {
         match out_ty {
-            MrtOutputType::Float => self.build_export_vec4(en, compr, vsrc, default_w),
+            MrtOutputType::Float => self.build_export_vec4(en, compr, vsrc, default_w, compr_unpack),
             MrtOutputType::Uint => {
                 if compr {
                     // GFX10.3 `SPI_SHADER_COL_FORMAT = UINT16_ABGR` compressed export:
@@ -2504,9 +2523,10 @@ impl IrEmitter {
         (local_idx, guard)
     }
 
-    /// Emit `if (exec_mask == 0u) { discard; }` in fragment shaders that track `exec_mask`,
-    /// marking subsequent control flow non-uniform per WGSL §16.4 so any later texture sample
-    /// avoids implicit derivatives.
+    /// Emit `if (exec_mask == 0u) { discard; }` in fragment shaders that track `exec_mask`.
+    /// WGSL `discard;` demotes invocations to helper invocations (matching D3D12/RDNA2 kill
+    /// semantics) and does NOT break derivative uniformity (`diagnostic(off, derivative_uniformity);`
+    /// is emitted for all fragment modules).
     pub(super) fn emit_fragment_exec_discard(&mut self) {
         if self.stage != ShaderStage::Fragment || self.exec_local.is_none() {
             return;
@@ -2521,11 +2541,12 @@ impl IrEmitter {
             accept,
             reject: naga::Block::new(),
         });
-        self.cf_nonuniform_return = true;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn translate_exp(
         &mut self,
+        inst_idx: usize,
         target: Rdna2ExportTarget,
         en: u8,
         compr: bool,
@@ -2537,7 +2558,13 @@ impl IrEmitter {
             return match target {
                 Rdna2ExportTarget::Null | Rdna2ExportTarget::Pos(1..=4) => true,
                 Rdna2ExportTarget::Pos(0) => {
-                    let comps = self.build_export_components(en, compr, vsrc, 1.0);
+                    let comps = self.build_export_components(
+                        en,
+                        compr,
+                        vsrc,
+                        1.0,
+                        MathFunction::Unpack2x16float,
+                    );
                     let (rec, rec_ok) = self.mesh_record_base_and_ok(layout, ms_global);
                     let (vert_idx, cond) =
                         self.mesh_lane_write_guard(layout.max_vertices, rec_ok);
@@ -2571,7 +2598,13 @@ impl IrEmitter {
                     if attr_idx >= layout.attribute_count() {
                         return true;
                     }
-                    let comps = self.build_export_components(en, compr, vsrc, 0.0);
+                    let comps = self.build_export_components(
+                        en,
+                        compr,
+                        vsrc,
+                        0.0,
+                        MathFunction::Unpack2x16float,
+                    );
                     let (rec, rec_ok) = self.mesh_record_base_and_ok(layout, ms_global);
                     let (vert_idx, cond) =
                         self.mesh_lane_write_guard(layout.max_vertices, rec_ok);
@@ -2674,7 +2707,7 @@ impl IrEmitter {
                 let Some(out_local) = self.vs_out_local else {
                     return false;
                 };
-                let val = self.build_export_vec4(en, compr, vsrc, 1.0);
+                let val = self.build_export_vec4(en, compr, vsrc, 1.0, MathFunction::Unpack2x16float);
                 let base_ptr = self.raw_expr(Expression::LocalVariable(out_local));
                 let field_ptr = self.emit_expr(Expression::AccessIndex {
                     base: base_ptr,
@@ -2698,7 +2731,7 @@ impl IrEmitter {
                 let Some(&member_idx) = self.vs_param_member_index.get(&clamped) else {
                     return false;
                 };
-                let val = self.build_export_vec4(en, compr, vsrc, 0.0);
+                let val = self.build_export_vec4(en, compr, vsrc, 0.0, MathFunction::Unpack2x16float);
                 let base_ptr = self.raw_expr(Expression::LocalVariable(out_local));
                 let field_ptr = self.emit_expr(Expression::AccessIndex {
                     base: base_ptr,
@@ -2736,7 +2769,12 @@ impl IrEmitter {
                     return false;
                 };
                 let mrt_ty = self.ps_mrt_types.get(&n).copied().unwrap_or_default();
-                let val = self.build_export_vec4_typed(en, compr, vsrc, 1.0, mrt_ty);
+                let compr_unpack = self
+                    .exp_compr_unpack_insts
+                    .get(&inst_idx)
+                    .copied()
+                    .map_or(MathFunction::Unpack2x16float, |u| u.math_function());
+                let val = self.build_export_vec4_typed(en, compr, vsrc, 1.0, mrt_ty, compr_unpack);
                 let base_ptr = self.raw_expr(Expression::LocalVariable(out_local));
                 let field_ptr = self.emit_expr(Expression::AccessIndex {
                     base: base_ptr,

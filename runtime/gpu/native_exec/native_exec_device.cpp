@@ -1,5 +1,6 @@
 // NativeExecutor::Impl translation unit: native_exec_device.cpp
 #include "gpu/native_exec/native_executor_impl.h"
+#include "gpu/native_exec/alias_scratch_content_cache.h"
 
 namespace playgta6::gpu::native_exec {
 
@@ -864,6 +865,7 @@ void NativeExecutor::Impl::release_device_objects() {
     alias_scratch_pool.clear([](wgpu::Buffer& b) {
         if (b) b.Destroy();
     });
+    alias_scratch_contents_for(this).reset_all();
     alias_merges.clear();
     alias_tex_merges.clear();
     alias_snaps.clear();
@@ -882,6 +884,9 @@ void NativeExecutor::Impl::release_device_objects() {
     min_twins_render.clear();
     min_twins_compute.clear();
     att_proxies.clear();
+    att_ds_blit_pipes.clear();
+    att_ds_blit_bgl = nullptr;
+    att_ds_blit_mod = nullptr;
     for (auto& p : show_pipe) p = nullptr;
     for (auto& b : show_bgl) b = nullptr;
     show_ub = nullptr;

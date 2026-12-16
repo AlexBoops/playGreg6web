@@ -9,7 +9,9 @@
 #include <set>
 #include <vector>
 
+#include "gpu/native_exec/alias_scratch_content_cache.h"
 #include "gpu/native_exec/alias_scratch_model.h"
+#include "gpu/native_exec/target_dump_model.h"
 #include "gpu/native_exec/view_alias_model.h"
 
 namespace {
@@ -493,6 +495,224 @@ void test_2419_scene_start_burst() {
     CHECK(scratch_peak_2419(true) == 192 * kMiB);
 }
 
+void test_alias_scratch_content_cache() {
+    AliasScratchContentCache cache;
+    const int scratch_a = 1, scratch_b = 2, src_buf = 3, other_buf = 4;
+    struct Write {
+        const void* buf;
+        uint64_t off, end, seq;
+    };
+    std::vector<Write> writes;
+    auto overlaps = [&](const void* b, uint64_t off, uint64_t sz, uint64_t seq) {
+        for (const Write& w : writes)
+            if (w.buf == b && w.seq > seq && w.off < off + sz && off < w.end) return true;
+        return false;
+    };
+
+    // Empty cache misses.
+    CHECK(!cache.is_valid(&scratch_a, 10, &src_buf, 0, 1024, overlaps));
+    cache.record(&scratch_a, 10, &src_buf, 0, 1024, /*seq=*/5);
+    // Exact match with no writes hits.
+    CHECK(cache.is_valid(&scratch_a, 10, &src_buf, 0, 1024, overlaps));
+    // Different encoder serial, buffer, offset, or size misses.
+    CHECK(!cache.is_valid(&scratch_a, 11, &src_buf, 0, 1024, overlaps));
+    CHECK(!cache.is_valid(&scratch_a, 10, &other_buf, 0, 1024, overlaps));
+    CHECK(!cache.is_valid(&scratch_a, 10, &src_buf, 256, 1024, overlaps));
+    CHECK(!cache.is_valid(&scratch_a, 10, &src_buf, 0, 512, overlaps));
+    // Disjoint write to same buffer after seq still hits!
+    writes.push_back({&src_buf, 4096, 8192, 6});
+    CHECK(cache.is_valid(&scratch_a, 10, &src_buf, 0, 1024, overlaps));
+    // Overlapping write BEFORE or AT seq still hits (happened before copy).
+    writes.push_back({&src_buf, 512, 768, 5});
+    CHECK(cache.is_valid(&scratch_a, 10, &src_buf, 0, 1024, overlaps));
+    // Overlapping write AFTER seq invalidates!
+    writes.push_back({&src_buf, 512, 768, 7});
+    CHECK(!cache.is_valid(&scratch_a, 10, &src_buf, 0, 1024, overlaps));
+    // Re-recording at seq 8 hits again until erased or cleared.
+    cache.record(&scratch_a, 10, &src_buf, 0, 1024, /*seq=*/8);
+    CHECK(cache.is_valid(&scratch_a, 10, &src_buf, 0, 1024, overlaps));
+    cache.erase(&scratch_a);
+    CHECK(!cache.is_valid(&scratch_a, 10, &src_buf, 0, 1024, overlaps));
+    cache.record(&scratch_b, 10, &src_buf, 2048, 256, /*seq=*/8);
+    CHECK(cache.size() == 1);
+    cache.clear();
+    CHECK(cache.size() == 0);
+
+    // Untracked legacy v1 bind-group tracking: v2/dummy groups with usage==nullptr are NOT untracked.
+    const int bg_v2_empty = 10, bg_v1 = 11, bg_dummy = 12;
+    CHECK(!cache.is_untracked_bg(nullptr));
+    CHECK(!cache.is_untracked_bg(&bg_v2_empty));
+    CHECK(!cache.is_untracked_bg(&bg_dummy));
+    cache.mark_untracked_bg(&bg_v1);
+    CHECK(cache.is_untracked_bg(&bg_v1));
+    CHECK(!cache.is_untracked_bg(&bg_v2_empty));
+    // Clearing content entries (e.g. mid-frame scratch trim) must NOT forget live v1 groups.
+    cache.clear();
+    CHECK(cache.is_untracked_bg(&bg_v1));
+    // Pointer reuse by a newly created v2 group clears the untracked mark.
+    cache.mark_tracked_bg(&bg_v1);
+    CHECK(!cache.is_untracked_bg(&bg_v1));
+    // Overflowing kMaxUntrackedBgs fails conservatively (treats unknown groups as untracked).
+    std::vector<int> many_v1(AliasScratchContentCache::kMaxUntrackedBgs + 2, 0);
+    for (const int& x : many_v1) cache.mark_untracked_bg(&x);
+    CHECK(cache.is_untracked_bg(&bg_v2_empty));
+    cache.clear_untracked_bgs();
+    CHECK(!cache.is_untracked_bg(&bg_v2_empty));
+}
+
+void test_target_dump_budgets() {
+    // Run-end budget: a repeating scratch target caps at max_run_end_per_target so late lighting/GI/bloom
+    // targets still get their run-end snapshots all the way to Present.
+    TargetDumpBudgets cfg;
+    cfg.max_run_end_snapshots = 30;
+    cfg.max_run_end_per_target = 4;
+    cfg.max_end_of_frame_targets = 8;
+    cfg.max_bound_targets = 3;
+    TargetDumpRunEndBudget run_b(cfg);
+    for (int i = 0; i < 20; ++i) {
+        const bool ok = run_b.try_take(/*id=*/7893, /*mip=*/0, /*layer=*/0, /*depth=*/false);
+        CHECK(ok == (i < 4));
+    }
+    CHECK(run_b.count_for(7893, 0, 0, false) == 4);
+    CHECK(run_b.total() == 4);
+    // Different mip/layer/depth of same texture ID has its own subresource quota.
+    CHECK(run_b.try_take(7893, 1, 0, false));
+    CHECK(run_b.try_take(7893, 0, 1, false));
+    CHECK(run_b.try_take(7893, 0, 0, true));
+    // Late lighting/tonemap targets still fit even after heavy earlier repetition.
+    CHECK(run_b.try_take(/*id=*/814, 0, 0, false));
+    CHECK(run_b.try_take(/*id=*/817, 0, 0, false));
+    // Global run-end cap is still enforced.
+    size_t extra = 0;
+    for (uint32_t id = 1000; id < 1100; ++id) {
+        if (run_b.try_take(id, 0, 0, false)) ++extra;
+    }
+    CHECK(run_b.total() == cfg.max_run_end_snapshots);
+    CHECK(extra == cfg.max_run_end_snapshots - 9);
+    // Reset cleanly starts a fresh frame.
+    run_b.reset();
+    CHECK(run_b.total() == 0);
+    CHECK(run_b.try_take(7893, 0, 0, false));
+
+    // End-of-frame budget: decoupled from run-end snapshots, and bound targets cannot starve colour/depth/storage.
+    TargetDumpEndBudget end_b(cfg);
+    for (size_t i = 0; i < 5; ++i) CHECK(end_b.try_take(/*is_bound=*/true) == (i < 3));
+    CHECK(end_b.bound() == 3);
+    CHECK(end_b.targets() == 0);
+    for (size_t i = 0; i < 10; ++i) CHECK(end_b.try_take(/*is_bound=*/false) == (i < 8));
+    CHECK(end_b.targets() == 8);
+}
+
+void test_wave11_write_tracker_subrange_and_pool_matching() {
+    // 1. BufferWriteTracker: > 32 disjoint writes on a slab must NOT falsely invalidate an untouched RO gap.
+    BufferWriteTracker wt;
+    const int slab = 1;
+    // Record 64 disjoint 4 KiB writes before and after an untouched RO slice [16 MiB, 42 MiB).
+    for (uint64_t i = 0; i < 32; ++i) {
+        wt.note_write(&slab, i * 8192, 4096);
+    }
+    const uint64_t snap_seq = wt.current_seq();
+    for (uint64_t i = 0; i < 40; ++i) {
+        wt.note_write(&slab, (64 * kMiB) + i * 8192, 4096);
+    }
+    CHECK(!wt.has_overlapping_write(&slab, 16 * kMiB, 26 * kMiB, snap_seq));
+    // An actual write overlapping [16 MiB, 42 MiB) MUST invalidate immediately.
+    wt.note_write(&slab, 20 * kMiB, 256);
+    CHECK(wt.has_overlapping_write(&slab, 16 * kMiB, 26 * kMiB, snap_seq));
+    // Overflow past kMaxRangesPerBuffer (256) merges smallest-gap neighbors, NOT the giant gap [0, 64 MiB).
+    BufferWriteTracker wt2;
+    const int slab2 = 2;
+    const uint64_t s0 = wt2.current_seq();
+    for (uint64_t i = 0; i < BufferWriteTracker::kMaxRangesPerBuffer + 16; ++i) {
+        // Dense writes in [0, 2 MiB) with 4 KiB gaps, leaving [16 MiB, 42 MiB) untouched.
+        wt2.note_write(&slab2, i * 8192, 4096);
+    }
+    wt2.note_write(&slab2, 100 * kMiB, 4096);
+    CHECK(wt2.range_count(&slab2) <= BufferWriteTracker::kMaxRangesPerBuffer);
+    CHECK(!wt2.has_overlapping_write(&slab2, 16 * kMiB, 26 * kMiB, s0));
+
+    // 2. AliasScratchContentCache: cross-encoder sub-range containment + destroy invalidation.
+    AliasScratchContentCache cache;
+    const int s_big = 10, s_other = 11, src = 20;
+    cache.record_global(&s_big, &src, 0, 174 * kMiB);
+    uint64_t rel = 999;
+    // Exact match.
+    CHECK(cache.match_slice_global(&s_big, &src, 0, 174 * kMiB, 256, &rel) && rel == 0);
+    // Aligned sub-range [24 MiB, 174 MiB) served at rel_off == 24 MiB!
+    CHECK(cache.match_slice_global(&s_big, &src, 24 * kMiB, 150 * kMiB, 256, &rel) && rel == 24 * kMiB);
+    // Unaligned sub-range rejected.
+    CHECK(!cache.match_slice_global(&s_big, &src, 24 * kMiB + 16, 1024, 256, &rel));
+    // Write outside [24 MiB, 174 MiB) (at [0, 4 KiB)) leaves [24 MiB, 174 MiB) valid!
+    cache.write_tracker().note_write(&src, 0, 4096);
+    CHECK(!cache.match_slice_global(&s_big, &src, 0, 174 * kMiB, 256, &rel));
+    CHECK(cache.has_write_invalidated_match_global(&src, 0, 174 * kMiB, 256));
+    CHECK(cache.match_slice_global(&s_big, &src, 24 * kMiB, 150 * kMiB, 256, &rel) && rel == 24 * kMiB);
+    // Source destruction removes cached entries so pointer reuse can never falsely hit.
+    cache.note_source_destroyed(&src);
+    CHECK(!cache.match_slice_global(&s_big, &src, 24 * kMiB, 150 * kMiB, 256, &rel));
+    CHECK(!cache.is_live_global(&s_other));
+
+    // 3. AliasScratchPool::try_borrow_matching + acquire_prefer_uncached:
+    //    Out-of-order dispatches [A, B] -> [B] hit B's cached scratch buffer without clobbering A's,
+    //    and a miss / twin writer prefers an uncached slot over a live cached slot!
+    AliasScratchPool<MockBuffer> pool;
+    MockFactory factory;
+    AliasScratchContentCache pcache;
+    const int buf_a = 100, buf_b = 101;
+    pool.begin_dispatch();
+    const MockBuffer m0 = pool.acquire(26 * kMiB, 1, factory);
+    const MockBuffer m1 = pool.acquire(26 * kMiB, 1, factory);
+    CHECK(m0.id != m1.id);
+    pcache.record_global(reinterpret_cast<const void*>(m0.id), &buf_a, 0, 26 * kMiB);
+    pcache.record_global(reinterpret_cast<const void*>(m1.id), &buf_b, 0, 26 * kMiB);
+    pool.end_dispatch();
+
+    // Dispatch 2 needs ONLY buf_b: try_borrow_matching finds m1 directly (not m0!).
+    pool.begin_dispatch();
+    MockBuffer hit_b{};
+    uint64_t rel_b = 999;
+    CHECK(pool.try_borrow_matching(
+        26 * kMiB, 2,
+        [&](const MockBuffer& b) {
+            return pcache.match_slice_global(reinterpret_cast<const void*>(b.id), &buf_b, 0, 26 * kMiB, 256, &rel_b);
+        },
+        &hit_b));
+    CHECK(hit_b.id == m1.id && rel_b == 0);
+    pool.end_dispatch();
+
+    // Invalidate m1 (buf_b written), keep m0 (buf_a) live: acquire_prefer_uncached picks m1 (stale), protecting m0!
+    pcache.write_tracker().note_write(&buf_b, 0, 4096);
+    CHECK(pcache.is_live_global(reinterpret_cast<const void*>(m0.id)));
+    CHECK(!pcache.is_live_global(reinterpret_cast<const void*>(m1.id)));
+    pool.begin_dispatch();
+    const MockBuffer twin_pick = pool.acquire_prefer_uncached(
+        26 * kMiB, 3, [&](const MockBuffer& b) { return pcache.is_live_global(reinterpret_cast<const void*>(b.id)); },
+        factory);
+    CHECK(twin_pick.id == m1.id);
+    pool.end_dispatch();
+
+    // 4. view_alias_model: when a writer is forced to twin by a huge reader, smaller readers on the
+    //    same buffer are NOT copied; prefer_writer_twin handles 4x ratio cleanly.
+    CHECK(prefer_writer_twin(16 * kMiB, 4 * kMiB));
+    CHECK(!prefer_writer_twin(1 * kMiB, 512 * kKiB));
+    auto bind = [](uint32_t binding, uint64_t off, uint64_t size, bool w) {
+        AliasBinding b;
+        b.buffer = 7;
+        b.binding = binding;
+        b.offset = off;
+        b.size = size;
+        b.writable = w;
+        return b;
+    };
+    const AliasPlan p = plan_alias_copies({
+        bind(0, 0, 174 * kMiB, false),   // huge reader -> forces writer to twin
+        bind(1, 0, 8 * kMiB, false),     // smaller reader on same buffer -> needs NO copy once writer twins!
+        bind(2, 0, 4 * kMiB, true),      // writer -> forced to twin
+    });
+    CHECK(p.copy.empty());
+    CHECK(p.twin.size() == 1 && p.twin[0] == 2);
+}
+
 int main() {
     test_size_classes_and_overflow();
     test_dispatch_reuse();
@@ -502,6 +722,9 @@ int main() {
     test_device_loss_clear();
     test_upsized_reuse();
     test_2419_scene_start_burst();
+    test_alias_scratch_content_cache();
+    test_target_dump_budgets();
+    test_wave11_write_tracker_subrange_and_pool_matching();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

@@ -190,6 +190,7 @@ fn rdna2_wgsl_output_to_json_emits_ro_pack_and_st_spill_and_omits_when_none_or_e
         address_sources: Vec::new(),
         ro_pack: rp,
         st_spill: sp,
+        sbuf_strides: None,
         dyn_heap: None,
         rt_prelude_version: None,
         bvh_ops: 0,
@@ -206,6 +207,7 @@ fn rdna2_wgsl_output_to_json_emits_ro_pack_and_st_spill_and_omits_when_none_or_e
         ir_opt: IrOptStats::default(),
         barriers_split: 0,
         barriers_dropped: 0,
+        fallback_stats: Default::default(),
     };
 
     // 1) Present: emits ro_pack, st_spill, and rect_list_expanded with exact fields.

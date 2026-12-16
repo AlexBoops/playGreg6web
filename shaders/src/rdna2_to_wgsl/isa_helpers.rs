@@ -863,6 +863,26 @@ pub(super) enum ChoiceWrite {
     CopySgpr(u8),
     /// Record `select(1u, 0u, scc)` at an `s_cselect_b32 sDst, sTrue, sFalse` instruction (C5).
     SelectFromScc,
+    /// Record bounded layer index `((vaddr - base_sgpr - addr_const_off) >> stride_shift)`
+    /// right before an indexed `buffer_load_dword*` that fetches a texture heap index.
+    LaneLayerFromVgpr {
+        vaddr: u8,
+        base_sgpr: Option<u8>,
+        addr_const_off: u32,
+        stride_shift: u8,
+    },
+    /// Initialize a `v_cndmask_b32` ladder selector: `select(false_arm, true_arm, cond_src)`.
+    LaneCndmaskInit {
+        cond_src: u16,
+        false_arm: u32,
+        true_arm: u32,
+    },
+    /// Update a `v_cndmask_b32` ladder selector with `arm` when `cond_src` is `on_true`.
+    LaneCndmaskUpdate {
+        cond_src: u16,
+        arm: u32,
+        on_true: bool,
+    },
 }
 
 /// GFX10.3 `VOP_SDWAB` (64-bit VOPC with `src0 == 0xF9`): when `w1[15]` (`sd`) is set and the
@@ -949,9 +969,8 @@ pub(super) struct ProgramPlan {
     pub(super) is_wave32: bool,
     pub(super) frag_attrs: Vec<u8>,
     pub(super) frag_attr_interp: BTreeMap<u8, FragAttrInterp>,
-    /// Fragment `(clamped_attr, attrchan)` channels read with `high = true` by `v_interp_*_f16`,
-    /// indicating the 32-bit attribute channel carries a packed `fp16x2` pair.
-    pub(super) frag_attr_f16_high_channels: BTreeSet<(u8, u8)>,
+    /// Fragment pre-rasterization `f16` attribute unpack plan (`// pg6_f16_interp: ...`).
+    pub(super) frag_f16_interp: super::frag_f16_interp::FragF16InterpPlan,
     /// Fragment-stage built-in input VGPR seeding plan (`@builtin(position)`, `@builtin(front_facing)`,
     /// `@builtin(sample_index)`).
     pub(super) frag_inputs: FragInputPlan,

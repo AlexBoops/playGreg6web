@@ -969,7 +969,8 @@ void test_submit_count_cut() {
     }
 }
 
-// A draw after a copy inside the render pass: the pipeline and bind group were set once before the copy.
+// A draw after a copy inside the render pass: prior pipeline/bind-group state survives the copy, and
+// viewport/scissor/blend/stencil/bind-group updates emitted while suspended (keep_kind == 1) apply on resume.
 void test_render_bindings_survive_copy(NativeExecutor& ex) {
     const ExecutorStats before = ex.stats();
     gpu::CommandEncoder setup;
@@ -977,30 +978,20 @@ void test_render_bindings_survive_copy(NativeExecutor& ex) {
          bytes_of(texture2(200, 2, 2, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst | GpuTextureUsage::CopySrc, 22)));
     emit(setup, GpuOpcode::CreateTexture2,
          bytes_of(texture2(201, 2, 2, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22)));
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(texture2(21910, 2, 2, GpuTextureUsage::CopyDst, 22)));
     std::vector<uint8_t> texels(256 + 8, 0);
     for (int y = 0; y < 2; ++y)
         for (int x = 0; x < 2; ++x) {
-            texels[y * 256 + x * 4 + 0] = 255;
-            texels[y * 256 + x * 4 + 1] = 128;
-            texels[y * 256 + x * 4 + 3] = 255;
+            texels[y * 256 + x * 4 + 0] = 255; texels[y * 256 + x * 4 + 1] = 128; texels[y * 256 + x * 4 + 3] = 255;
         }
-    GpuWriteTexturePayload wt;
-    std::memset(&wt, 0, sizeof wt);
-    wt.texture_id = 200;
-    wt.width = 2;
-    wt.height = 2;
-    wt.depth_or_layers = 1;
-    wt.bytes_per_row = 256;
-    wt.rows_per_image = 2;
-    wt.data_len = static_cast<uint32_t>(texels.size());
+    GpuWriteTexturePayload wt{};
+    wt.texture_id = 200; wt.width = 2; wt.height = 2; wt.depth_or_layers = 1;
+    wt.bytes_per_row = 256; wt.rows_per_image = 2; wt.data_len = static_cast<uint32_t>(texels.size());
     std::vector<uint8_t> wtv = bytes_of(wt);
     wtv.insert(wtv.end(), texels.begin(), texels.end());
     emit(setup, GpuOpcode::WriteTexture, wtv);
-    GpuCreateSampler2Payload sp;
-    std::memset(&sp, 0, sizeof sp);
-    sp.id = 202;
-    sp.max_anisotropy = 1;
-    sp.lod_max_clamp = 32.0f;
+    GpuCreateSampler2Payload sp{};
+    sp.id = 202; sp.max_anisotropy = 1; sp.lod_max_clamp = 32.0f;
     emit(setup, GpuOpcode::CreateSampler2, bytes_of(sp));
     setup.create_shader_module(203, GpuShaderStage::Vertex, kTexturedTriangle);
     setup.create_shader_module(204, GpuShaderStage::Fragment, kTexturedTriangle);
@@ -1009,15 +1000,11 @@ void test_render_bindings_survive_copy(NativeExecutor& ex) {
                     layout_entry(1, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Sampler, 0)});
     emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(207, 203, 204, 206)));
     create_bind_group(setup, 208, 205, {bg_entry(0, GpuBindResourceType::TextureView, 200), bg_entry(1, GpuBindResourceType::Sampler, 202)});
+    create_bind_group(setup, 21909, 205, {bg_entry(0, GpuBindResourceType::TextureView, 201), bg_entry(1, GpuBindResourceType::Sampler, 202)});
     run(ex, setup);
 
-    GpuCopyTexturePayload c;
-    std::memset(&c, 0, sizeof c);
-    c.dst_id = 201;
-    c.src_id = 200;
-    c.width = 2;
-    c.height = 2;
-    c.depth_or_layers = 1;
+    GpuCopyTexturePayload c{};
+    c.dst_id = 21910; c.src_id = 200; c.width = 2; c.height = 2; c.depth_or_layers = 1;
     gpu::CommandEncoder frame;
     frame.begin_frame();
     auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
@@ -1030,16 +1017,38 @@ void test_render_bindings_survive_copy(NativeExecutor& ex) {
     frame.draw(3);
     frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
     frame.present();
-    run(ex, frame);
-    ex.wait_idle();
-    ex.poll();
+    run(ex, frame); ex.wait_idle(); ex.poll();
     CHECK(ex.stats().device_errors == before.device_errors);
-    CHECK(ex.stats().draws == before.draws + 2);
-    CHECK(ex.stats().draws_skipped == before.draws_skipped);
+    CHECK(ex.stats().draws == before.draws + 2 && ex.stats().draws_skipped == before.draws_skipped);
     CHECK(frame_is(ex, {0, 128, 255, 255}));
+
+    gpu::CommandEncoder f2;
+    f2.begin_frame();
+    auto blue = swapchain_pass(GpuLoadOp::Clear, 0, 0, 1, 1);
+    f2.emit_packet(GpuOpcode::BeginRenderPass, &blue, sizeof blue);
+    f2.set_pipeline(207);
+    set_bind_group2(f2, 0, 21909);  // black before mid-pass copy
+    emit(f2, kGpuOpcodeCopyTexture, bytes_of(c));  // suspends render pass (keep_kind == 1)
+    emit(f2, GpuOpcode::SetViewport, bytes_of(GpuSetViewportPayload{0.0f, 0.0f, 16.0f, 32.0f, 0.0f, 1.0f}));
+    emit(f2, GpuOpcode::SetScissorRect, bytes_of(GpuSetScissorRectPayload{0, 0, 32, 16}));
+    emit(f2, GpuOpcode::SetBlendConstant, bytes_of(GpuSetBlendConstantPayload{0.25f, 0.5f, 0.75f, 1.0f}));
+    emit(f2, GpuOpcode::SetStencilReference, bytes_of(GpuSetStencilReferencePayload{7}));
+    set_bind_group2(f2, 0, 208);  // orange while suspended
+    f2.draw(3);
+    f2.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    f2.present();
+    run(ex, f2); ex.wait_idle(); ex.poll();
+    FrameImage img; std::string err;
+    CHECK(ex.read_last_frame(&img, &err) && img.pixels.size() == kW * kH * 4);
+    auto px_eq = [&](uint32_t x, uint32_t y, Px p) {
+        const size_t o = (size_t{y} * kW + x) * 4;
+        return o + 3 < img.pixels.size() && img.pixels[o] == p.b && img.pixels[o + 1] == p.g &&
+               img.pixels[o + 2] == p.r && img.pixels[o + 3] == p.a;
+    };
+    CHECK(px_eq(4, 4, {0, 128, 255, 255}) && px_eq(24, 4, {255, 0, 0, 255}) && px_eq(4, 24, {255, 0, 0, 255}));
+    CHECK(ex.stats().device_errors == before.device_errors);
     gpu::CommandEncoder done;
-    done.destroy_resource(200);
-    done.destroy_resource(201);
+    done.destroy_resource(200); done.destroy_resource(201); done.destroy_resource(21910);
     run(ex, done);
 }
 
@@ -6321,7 +6330,7 @@ void test_bind_group_binding_fit(NativeExecutor& ex) {
     gpu::CommandEncoder setup;
     setup.create_buffer(9500, GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, 128 * 1024);
     emit(setup, GpuOpcode::CreateTexture2,
-         bytes_of(texture2(9501, 2, 2, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 7)));  // r16uint
+         bytes_of(texture2(9501, 2, 2, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 7)));  // r16uint (no float bitcast twin)
     std::vector<uint8_t> bgl;
     const GpuBindGroupLayoutEntry u = layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 0);
     const GpuBindGroupLayoutEntry t = layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::Texture, 0, 2);
@@ -6398,7 +6407,7 @@ void test_view_dimension_matches_entry(NativeExecutor& ex) {
     CHECK(s.view_dim_coerced == before.view_dim_coerced + 6);
     CHECK(s.view_dim_unfixable == before.view_dim_unfixable);
 
-    // A cube entry over a 2-layer texture cannot be satisfied: counted, not coerced.
+    // A cube entry over a 2-layer 2D texture is promoted via a 6-layer cube twin (no error, not unfixable).
     gpu::CommandEncoder two;
     GpuCreateTexture2Payload t2 = texture2(9650, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22);
     t2.depth_or_layers = 2;
@@ -6413,7 +6422,9 @@ void test_view_dimension_matches_entry(NativeExecutor& ex) {
     run(ex, two);
     ex.wait_idle();
     ex.poll();
-    CHECK(ex.stats().view_dim_unfixable == before.view_dim_unfixable + 1);
+    CHECK(ex.stats().device_errors == before.device_errors);
+    CHECK(ex.stats().invalid_bind_groups == before.invalid_bind_groups);
+    CHECK(ex.stats().view_dim_unfixable == before.view_dim_unfixable);
 
     // A volume meeting 2d / 2d-array entries (the title's default SRV of a 3d texture, a texture_2d binding) and
     // a 2d texture meeting a 3d entry: no view has the entry's dimension, so the entry is its dummy and the
@@ -6439,7 +6450,7 @@ void test_view_dimension_matches_entry(NativeExecutor& ex) {
     const ExecutorStats& sv = ex.stats();
     CHECK(sv.device_errors == before.device_errors);
     CHECK(sv.invalid_bind_groups == before.invalid_bind_groups);
-    CHECK(sv.view_dim_unfixable == before.view_dim_unfixable + 4);
+    CHECK(sv.view_dim_unfixable == before.view_dim_unfixable + 3);
     CHECK(sv.view_dim_unfixable_kinds.at("3d->2d") >= 1);
     CHECK(sv.view_dim_unfixable_kinds.at("3d->2d-array") >= 1);
     CHECK(sv.view_dim_unfixable_kinds.at("2d-array->3d") >= 1);

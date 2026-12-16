@@ -72,8 +72,11 @@ void configure(const Options& options);
 Options options();
 bool enabled();
 
-inline constexpr uint32_t kMaxRanges = 16384;
+inline constexpr uint32_t kMaxRanges = 32768;
 inline constexpr uint32_t kWriteChunkBytes = 64u << 10;
+inline constexpr uint64_t kGuestSmallHashChunkBytes = 4u << 10;
+inline constexpr uint64_t kGuestSmallSpanBytes = 64u << 10;
+inline constexpr uint64_t kMaxGuestRefreshScanBytesPerList = 8ull << 20;
 inline constexpr uint64_t kMinArenaBytes = 4ull << 20;
 inline constexpr uint32_t kMaxPlacementsPerDispatch = 64;
 inline constexpr uint64_t kMaxPlacementBytesPerDispatch = 32ull << 20;
@@ -126,13 +129,14 @@ struct Counters {
     // Selection (the last one, and how often it ran) and arena sizing.
     uint64_t selections = 0, selected = 0, selected_bytes = 0, unwritten = 0, oversized = 0, over_budget = 0;
     uint64_t over_budget_bytes = 0, over_budget_small = 0;
-    uint64_t arena_grows = 0;
+    uint64_t arena_grows = 0, tail_defrags = 0, full_resets = 0;
     // CPU uploads mirrored into the arena, copies dropped because their resource went away.
     uint64_t mirror_writes = 0, mirror_bytes = 0, copies_dropped = 0;
     // Raw-VA (heap_unmapped) descriptors and unwritten ID3D12Resource guest-RAM recovery.
     uint64_t raw_va_candidates = 0, raw_va_bytes = 0, raw_va_unreadable = 0;
     uint64_t raw_va_selected = 0, raw_va_selected_bytes = 0;
     uint64_t raw_va_uploads = 0, raw_va_upload_bytes = 0;
+    uint64_t raw_va_refreshes = 0, raw_va_refresh_bytes = 0;
     uint64_t unwritten_nonzero_guest = 0, unwritten_nonzero_bytes = 0;
 };
 
@@ -155,6 +159,9 @@ public:
     void confirm_copies(std::vector<CopyOp>* copies);
     // A compute dispatch bound `resource_id` writable (its arena copy is stale from now on).
     void note_gpu_write(uint32_t resource_id);
+    // A compute dispatch / GPU pass wrote `[offset, offset + bytes)` of `resource_id`: narrows the
+    // arena refresh copy to the dirtied subrange(s) when resident (full resource when bytes == 0 or UINT64_MAX).
+    void note_gpu_write_range(uint32_t resource_id, uint64_t offset, uint64_t bytes);
     // CPU bytes uploaded into `resource_id` at `offset` (a queue write in `encoder`): marks the
     // resource as holding content and writes the same bytes into its arena range when resident.
     void note_cpu_write(uint32_t resource_id, uint64_t offset, const void* data, uint64_t bytes,
@@ -176,6 +183,8 @@ private:
     uint64_t trim_readable_guest_span_locked(uint64_t va, uint64_t bytes) const;
     bool probe_guest_nonzero_locked(uint64_t va, uint64_t bytes) const;
     void upload_guest_backed_copy_locked(const CopyOp& c, CommandEncoder& encoder);
+    void refresh_guest_backed_locked(uint64_t list_serial, CommandEncoder& encoder);
+    void read_guest_chunk_locked(uint64_t va, uint64_t valid_bytes, uint64_t off, uint64_t len, uint8_t* dst) const;
 
     DeviceHooks hooks_;
     mutable std::mutex mutex_;
@@ -187,19 +196,28 @@ private:
     uint64_t heap_generation_ = 0;
     uint64_t heap_scan_list_ = 0;
     uint32_t heap_slots_ = 0;
-    std::vector<uint32_t> words_;       // last heap words written to the meta
-    std::vector<uint8_t> snapshot_;     // scratch: the heap's bytes
-    std::vector<Resource> candidates_;  // the heap's buffers
-    std::vector<Resource> wanted_;      // the selection (versions refreshed per plan)
-    std::vector<uint32_t> meta_scratch_;
+    std::vector<uint32_t> words_;              // last heap words written to the meta
+    std::vector<uint32_t> fresh_words_;        // scratch: current heap words during scan
+    std::vector<uint8_t> snapshot_;            // scratch: the heap's bytes
+    std::vector<Resource> candidates_;         // the heap's buffers
+    std::unordered_set<uint32_t> candidate_ids_;
+    std::vector<Resource> wanted_;             // the selection (versions refreshed per plan)
+    std::vector<uint32_t> ranges_scratch_;     // scratch: packed range table dwords
+    std::vector<uint32_t> last_ranges_words_;  // last range table dwords written to the meta
+    uint32_t last_ranges_dw_ = 0;
+    uint32_t last_header_[kHeaderDwords] = {};
+    bool last_header_valid_ = false;
     std::unordered_map<uint32_t, uint64_t> last_write_;   // resource -> serial of its last write (CPU or GPU)
     std::unordered_map<uint32_t, uint64_t> gpu_write_;    // resource -> serial of its last compute write
+    std::unordered_map<uint32_t, DirtyRangeSet> gpu_dirty_;  // resident resource -> dirty GPU subranges
     bool ranges_dirty_ = true;
     uint32_t device_generation_ = 0;  // device_generation::current() the buffers' contents belong to
     bool selection_dirty_ = true;     // candidates or the written set changed since the last selection
     bool defragged_for_selection_ = false;
+    bool selection_plan_pending_ = false;  // full Arena::plan needed (new selection / deferred / recovery)
     bool plan_dirty_ = false;         // the arena has work: new selection, deferred placements, stale copies
     uint64_t selection_list_ = 0;
+    uint64_t last_selection_serial_ = 0;
     Plan plan_{};
     Counters counters_{};
     std::vector<uint64_t> selected_top_bytes_;
@@ -212,6 +230,11 @@ private:
     std::unordered_map<uint64_t, uint32_t> raw_id_by_va_;
     std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> guest_span_by_id_;
     std::unordered_set<uint32_t> guest_backed_ids_;
+    std::unordered_map<uint32_t, std::vector<uint64_t>> guest_chunk_hashes_;
+    std::unordered_map<uint32_t, uint64_t> guest_uploaded_list_;
+    std::unordered_set<uint32_t> guest_hot_ids_;
+    uint64_t guest_refresh_list_ = 0;
+    size_t guest_refresh_large_cursor_ = 0;
     std::unordered_set<uint32_t> probed_unwritten_;
     // note_cpu_write's state, under the leaf mirror_mutex_ (taken inside mutex_, never around it):
     // where each resident resource lives in the arena, and the resources written since the last drain.

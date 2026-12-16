@@ -60,11 +60,24 @@ inline EntryViewFit fit_view_to_entry(uint8_t tex_dim, uint32_t tex_layers, uint
             r.layer_count = 6;
             break;
         case 5:
-            if (want < 6) { r.fit = ViewFit::Unfixable; return r; }
-            r.layer_count = want / 6 * 6;
+            if (avail < 6) { r.fit = ViewFit::Unfixable; return r; }
+            r.layer_count = (want >= 6 ? want : avail) / 6 * 6;
             break;
     }
     return r;
+}
+
+// Whether a single-sample 2D texture bound to a sampled Cube (4) or CubeArray (5) layout entry
+// cannot create a valid WebGPU cube view directly (fewer than 6 available layers, or non-square
+// extent width != height) and must instead bind through a 6-layer square Cube twin copying
+// available slices (clamped) across all mip levels.
+inline bool needs_cube_twin(uint8_t tex_dim, uint32_t width, uint32_t height, uint32_t tex_layers,
+                            uint32_t sample_count, uint32_t base_layer, uint8_t entry_dim) {
+    if (tex_dim != 1 || sample_count != 1 || (entry_dim != 4 && entry_dim != 5)) return false;
+    if (width == 0 || height == 0) return false;
+    const uint32_t avail = tex_layers > base_layer ? tex_layers - base_layer : 0;
+    if (avail == 0) return false;
+    return avail < 6 || width != height;
 }
 
 // A view's subresource range must lie inside the texture it is created on (Dawn: "Texture view array layer
@@ -145,9 +158,10 @@ inline bool ranges_overlap(const AliasBinding& a, const AliasBinding& b) {
 //    a binding staying on the buffer is bound through a scratch copy whose changed words are merged back
 //    after the dispatch (`twin`).
 // A small writable range overlapping (or sharing a buffer with) a much larger read-only one: the writer is the
-// cheap side to run on a scratch copy (a few bytes in, the changed words back) instead of copying the reader.
+// cheap side to run on a scratch copy (copy2 + diff-merge = ~5-6x w_size vs copy1 = 2x ro_size, so w_size * 4 <=
+// ro_size is strictly cheaper than copying the reader).
 inline bool prefer_writer_twin(uint64_t ro_size, uint64_t w_size) {
-    return ro_size >= 65536 && w_size != 0 && w_size * 8 <= ro_size;
+    return ro_size >= 65536 && w_size != 0 && w_size <= ro_size / 4;
 }
 
 inline AliasPlan plan_alias_copies(const std::vector<AliasBinding>& v) {
@@ -156,14 +170,9 @@ inline AliasPlan plan_alias_copies(const std::vector<AliasBinding>& v) {
     for (size_t i = 0; i < v.size(); ++i) {
         for (size_t j = i + 1; j < v.size(); ++j) {
             const AliasBinding &a = v[i], &b = v[j];
-            if (a.buffer != b.buffer || (!a.writable && !b.writable)) continue;
-            if (a.writable && b.writable) continue;
+            if (a.buffer != b.buffer || a.writable == b.writable) continue;
             const size_t ro = a.writable ? j : i, w = a.writable ? i : j;
-            if (prefer_writer_twin(v[ro].size, v[w].size)) {
-                forced[w] = true;
-                continue;
-            }
-            if (std::find(p.copy.begin(), p.copy.end(), ro) == p.copy.end()) p.copy.push_back(ro);
+            if (prefer_writer_twin(v[ro].size, v[w].size)) forced[w] = true;
         }
     }
     std::vector<size_t> direct;
@@ -175,7 +184,17 @@ inline AliasPlan plan_alias_copies(const std::vector<AliasBinding>& v) {
         if (hit) p.twin.push_back(j);
         else direct.push_back(j);
     }
-    std::sort(p.copy.begin(), p.copy.end());
+    // Only read-only bindings sharing a buffer with a writer that STAYS on the original buffer (`direct`)
+    // need a read-only copy: if every writer on that buffer was twinned onto scratch, no conflict remains.
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i].writable) continue;
+        for (size_t d : direct) {
+            if (v[d].buffer == v[i].buffer) {
+                p.copy.push_back(i);
+                break;
+            }
+        }
+    }
     return p;
 }
 

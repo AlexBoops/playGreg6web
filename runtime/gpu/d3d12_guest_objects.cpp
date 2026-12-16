@@ -15,6 +15,7 @@
 #include <cstring>
 
 #include "gpu/bind_group_trace.h"
+#include "gpu/cbv_slot_read.h"
 #include "gpu/depth_twin_helpers.h"
 #include "gpu/ffx_upscale_bridge.h"
 #include "gpu/device_generation.h"
@@ -2137,25 +2138,38 @@ void Device::MemorySlotSource::snapshot_batch(d3d::SlotWindowBatch* batch) const
     }
 }
 
-bool Device::MemorySlotSource::read_gpu_memory(uint64_t gpu_address, void* out, size_t bytes) const {
-    const uint64_t cpu_va = gpu_address != 0 ? device_.cpu_address_for_gpu(gpu_address) : 0;
-    return cpu_va != 0 && (com::read_guest(cpu_va, out, bytes) ||
-           (os::xmem_windows::has_gpu_page_mappings_in_range(gpu_address, bytes) &&
-            streamed_residency::read_gpu_window_best_effort(gpu_address, cpu_va, static_cast<uint8_t*>(out), bytes)));
+bool Device::MemorySlotSource::buffer_va_and_size(const d3d::DescriptorHeap& heap, uint32_t index,
+                                                  uint64_t* gpu_va, uint64_t* byte_size) const {
+    uint32_t words[gfx10::kBufferDwords] = {};
+    if (index >= heap.capacity() || heap.increment() < bridge::kCbvWordBytes) return false;
+    const uint64_t off = uint64_t{index} * heap.increment();
+    const uint64_t cpu_slot = heap.desc().cpu_address != 0 ? heap.desc().cpu_address + off : 0ull;
+    const uint64_t gpu_slot = cpu_slot != 0 ? cpu_slot : 0ull;
+    const bool ok = (cpu_slot != 0 && com::read_guest(cpu_slot, words, sizeof(words))) ||
+                    read_gpu_memory(gpu_slot, words, sizeof(words));
+    return ok && cbv_slot_read::decode_smem_buffer_va_and_size(words, gpu_va, byte_size);
 }
 
+bool Device::MemorySlotSource::read_gpu_memory(uint64_t gpu_address, void* out, size_t bytes) const {
+    if (gpu_address == 0) return false;
+    const uint64_t cpu_va = device_.cpu_address_for_gpu(gpu_address);
+    if (os::xmem_windows::has_gpu_page_mappings_in_range(gpu_address, bytes))
+        return streamed_residency::read_gpu_window_best_effort(gpu_address, cpu_va, static_cast<uint8_t*>(out), bytes);
+    return (cpu_va != 0 && com::read_guest(cpu_va, out, bytes)) || (cpu_va != gpu_address && com::read_guest(gpu_address, out, bytes));
+}
 void Device::MemorySlotSource::note(uint32_t kind, uint32_t status, uint64_t address) const {
     device_.slot_reads_[kind][status].fetch_add(1, std::memory_order_relaxed);
-    if (status == static_cast<uint32_t>(bridge::DecodeStatus::Ok)) {
-        return;
-    }
+    if (status == static_cast<uint32_t>(bridge::DecodeStatus::Ok)) return;
     const uint32_t bit = 1u << (kind * 7 + status);
     if ((device_.slot_reads_reported_.fetch_or(bit) & bit) == 0) {
         static constexpr const char* kKinds[4] = {"CBV", "SRV", "UAV", "sampler"};
-        os::log(std::string("d3d12_xs: root table ") + kKinds[kind] + " slot at " + hex(address) + " read from descriptor memory: " +
-                bridge::decode_status_name(static_cast<bridge::DecodeStatus>(status)) +
-                " (bound as null; first of its kind)");
+        os::log(std::string("d3d12_xs: root table ") + kKinds[kind] + " slot at " + hex(address) + " read from descriptor memory: " + bridge::decode_status_name(static_cast<bridge::DecodeStatus>(status)) + " (bound as null; first of its kind)");
     }
+}
+d3d::ViewDescriptor Device::MemorySlotSource::view_existing(const d3d::DescriptorHeap& heap, uint32_t index, d3d::DescriptorRangeType range) const {
+    uint32_t words[bridge::kViewSlotBytes / 4] = {}; d3d::ViewDescriptor v;
+    if (heap.increment() >= bridge::kViewSlotBytes && com::read_guest(heap.desc().cpu_address + uint64_t{index} * heap.increment(), words, bridge::kViewSlotBytes)) (void)bridge::decode_view_words(*device_.bridge_, words, range, &v);
+    return v;
 }
 
 d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& heap, uint32_t index,
@@ -2194,7 +2208,7 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
                                                                     : d3d::DescriptorKind::Srv;
                     v.dimension = static_cast<uint8_t>(d3d::ViewDimension::Buffer);
                     v.resource_id = reloc_id;
-                    v.structure_byte_stride = 1;
+                    v.structure_byte_stride = 1; v.hw_vsharp_stride = sbuf_stride::encode_hw_vsharp_stride(b.stride);
                     v.first_element_or_address = reloc_offset;
                     v.num_elements_or_size = static_cast<uint32_t>(std::min<uint64_t>(byte_size, uint64_t{0xFFFFFFFFu}));
                     status = bridge::DecodeStatus::Ok;
@@ -2230,24 +2244,12 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
                 uint32_t dxgi_format = gfx10::dxgi_format(img.format, img.dst_sel);
                 xbox::AddressTextureViewInfo view_info{};
                 if (xbox::lookup_address_texture_view(img.base, &view_info)) {
-                    if (view_info.dxgi_format != 0) {
-                        dxgi_format = view_info.dxgi_format;
-                    }
-                    if (view_info.d3d12_layout != 0) {
-                        d3d12_layout = view_info.d3d12_layout;
-                    }
-                    if (view_info.width != 0) {
-                        width = view_info.width;
-                    }
-                    if (view_info.height != 0) {
-                        height = view_info.height;
-                    }
-                    if (view_info.depth != 0) {
-                        depth = std::max<uint32_t>(min_depth, view_info.depth);
-                    }
-                    if (view_info.mip_levels != 0) {
-                        mip_levels = std::max<uint32_t>(mip_levels, view_info.mip_levels);
-                    }
+                    if (view_info.dxgi_format != 0) dxgi_format = view_info.dxgi_format;
+                    if (view_info.d3d12_layout != 0) d3d12_layout = view_info.d3d12_layout;
+                    if (view_info.width != 0) width = view_info.width;
+                    if (view_info.height != 0) height = view_info.height;
+                    if (view_info.depth != 0) depth = std::max<uint32_t>(min_depth, view_info.depth);
+                    if (view_info.mip_levels != 0) mip_levels = std::max<uint32_t>(mip_levels, view_info.mip_levels);
                 }
                 const bool uav = range == d3d::DescriptorRangeType::Uav;
                 if (dxgi_format != 0 &&
@@ -2264,11 +2266,10 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
         if (range == d3d::DescriptorRangeType::Cbv && status == bridge::DecodeStatus::UnresolvedAddress &&
             v.first_element_or_address != 0) {
             count_work(Work::CbvSlotsUnresolved);
-            const uint64_t size = std::clamp<uint64_t>(v.num_elements_or_size != 0 ? v.num_elements_or_size
-                                                                                    : bridge::kMaxUniformBindingSize,
-                                                       16u, bridge::kMaxUniformBindingSize);
-            uint32_t home_id = 0;
-            uint64_t home_offset = 0;
+            const uint64_t size = std::clamp<uint64_t>(
+                v.num_elements_or_size != 0 ? v.num_elements_or_size : bridge::kMaxUniformBindingSize, 16u,
+                bridge::kMaxUniformBindingSize);
+            uint32_t home_id = 0; uint64_t home_offset = 0;
             if (device_.relocate_uniform(v.first_element_or_address, size, 0, &home_id, &home_offset)) {
                 v.resource_id = home_id;
                 v.counter_offset_in_bytes = home_offset;

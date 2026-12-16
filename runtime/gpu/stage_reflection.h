@@ -470,6 +470,9 @@ enum class ReflectedSource : uint8_t {
     LaneIndexedSamplerHeap,  // per-lane index into a window of the heap (lane_*), G62
     LaneIndexedResourceHeap,
     CubeArrayLut,  // standard WebGPU 1.0 cubemap array slot->layer LUT (pg6_cube_lut)
+    SbufStrideTable,  // runtime V#.STRIDE uniform table (pg6_sbuf_strides)
+    TexBankLut,    // standard WebGPU 1.0 bindless texture/sampler bank LUT (pg6_*_lut)
+    TexBankSlot,   // standard WebGPU 1.0 bindless texture/sampler bank slot (0..K-1)
     Unresolved,  // origin not traced by the translator: bound as the default (version >= 3), G62
 };
 
@@ -651,7 +654,8 @@ struct ReflectedBinding {
             return detail::lookup_binding_ext(payload0_).user_sgpr;
         }
         if (ext_kind_ == kExtInline && source != ReflectedSource::Unresolved &&
-            source != ReflectedSource::StaticSampler) {
+            source != ReflectedSource::StaticSampler && source != ReflectedSource::TexBankLut &&
+            source != ReflectedSource::TexBankSlot) {
             return payload1_;
         }
         return 0;
@@ -673,7 +677,8 @@ struct ReflectedBinding {
             return detail::lookup_binding_ext(payload0_).table_byte_offset;
         }
         if (ext_kind_ == kExtInline && source != ReflectedSource::StaticSampler &&
-            source != ReflectedSource::Unresolved) {
+            source != ReflectedSource::Unresolved && source != ReflectedSource::TexBankLut &&
+            source != ReflectedSource::TexBankSlot) {
             return payload0_;
         }
         return 0;
@@ -961,6 +966,26 @@ struct ReflectedBinding {
         return {};
     }
 
+    uint8_t tex_bank_kind() const noexcept {
+        if (ext_kind_ == kExtInline && source == ReflectedSource::TexBankLut) return static_cast<uint8_t>(payload0_ & 0xffu);
+        if (ext_kind_ == kExtInline && source == ReflectedSource::TexBankSlot) return static_cast<uint8_t>((payload0_ >> 8) & 0xffu);
+        return 0u;
+    }
+    uint8_t tex_bank_slot() const noexcept {
+        if (ext_kind_ == kExtInline && source == ReflectedSource::TexBankSlot) return static_cast<uint8_t>(payload0_ & 0xffu);
+        return 0u;
+    }
+    void set_tex_bank_lut(uint8_t bank_kind) noexcept {
+        ext_kind_ = kExtInline;
+        payload0_ = bank_kind;
+        payload1_ = 0;
+    }
+    void set_tex_bank_slot(uint8_t bank_kind, uint8_t slot) noexcept {
+        ext_kind_ = kExtInline;
+        payload0_ = (static_cast<uint32_t>(bank_kind) << 8) | slot;
+        payload1_ = 0;
+    }
+
     uint32_t index_chain() const noexcept {
         return ext_kind_ == kExtFull ? detail::lookup_binding_ext(payload0_).index_chain : 0u;
     }
@@ -1039,7 +1064,8 @@ struct StageReflection {
     // (group 3, bindings 16-21). Bit i = binding 16 + i. Set by a stage-level "rt_arena": true (all
     // six) or by bindings {"group": 3, "binding": 16..21, "source": {"rt_arena": true}}; those
     // bindings are runtime-owned and are not joined to the root signature.
-    uint32_t rt_arena_mask = 0;
+    uint16_t rt_arena_mask = 0;
+    uint16_t sbuf_stride_pool_id_ = 0;
     // Set by shift_legacy_fragment_bindings: every @group(0) binding number of the stage was raised
     // by this much, so the module built for the stage must be renumbered the same way
     // (pack_key_code(key, shift)). 0 = numbered as translated.
@@ -1087,6 +1113,13 @@ struct StageReflection {
         if (!entries.empty()) {
             has_st_spill = true;
         }
+    }
+    const sbuf_stride::Table* sbuf_strides() const noexcept {
+        return sbuf_stride::lookup_stage_table(sbuf_stride_pool_id_);
+    }
+    void set_sbuf_strides(sbuf_stride::Table t) {
+        const uint32_t id = sbuf_stride::intern_stage_table(std::move(t));
+        sbuf_stride_pool_id_ = id <= 0xffffu ? static_cast<uint16_t>(id) : 0u;
     }
     void set_pack_entries(std::span<const ReflectedBinding> ro_pack,
                           std::span<const ReflectedBinding> st_spill) noexcept {
@@ -1342,14 +1375,25 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                           bridge::PipelineLayoutDesc* out, std::string* report, JoinStats* stats = nullptr,
                           const JoinOptions& options = {});
 
+// Semantic (name, index) from a vertex shader's DXBC ISG1/ISGN input signature, ordered by VS
+// input register for matching `positional` FSSM attributes against reordered D3D12 input layouts.
+struct ReflectedInputSemantic {
+    std::string name;
+    uint32_t index = 0;
+};
+bool match_input_semantic_name(const char* elem_name, std::string_view want_name) noexcept;
+
 // Vertex attributes for a pack-resolved vertex stage: each reflected input is matched to the input
 // element of its slot that covers its byte offset. An element starting at that offset gives its own
 // format (its component class must match the input's: float for unorm/snorm/float formats, uint,
 // sint); an input inside an element needs its fetch format. Elements no input reads are dropped.
 // An input no element covers is not a failure: D3D12 reads (0, 0, 0, 1), so it becomes a
 // `constant_default` fetch. False (one line per failed location in *report) when the classes differ.
+// When `vs_semantics` is provided, `positional` FSSM inputs match by DXBC ISG1/ISGN semantic
+// `(SemanticName, SemanticIndex)` instead of raw D3D12_INPUT_ELEMENT_DESC array index.
 bool join_vertex_inputs(const StageReflection& vs, const pso::D3D12InputElementDesc* elements, uint32_t count,
-                        std::vector<pso::VertexInputFetch>* out, std::string* report, JoinStats* stats = nullptr);
+                        std::vector<pso::VertexInputFetch>* out, std::string* report, JoinStats* stats = nullptr,
+                        const ReflectedInputSemantic* vs_semantics = nullptr, uint32_t vs_semantic_count = 0);
 
 // Compute non-identity PS->VS @location remaps by matching `ps.ps_inputs[i].semantic_reg` against
 // `vs.vs_outputs[j].semantic_reg` (SPI_PS_INPUT_CNTL, #2085). Skips unused PS inputs (`has_mask && mask == 0`)

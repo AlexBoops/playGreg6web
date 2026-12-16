@@ -18,7 +18,7 @@ use crate::ir_opt::{
     optimize_module_with_config, sanitize_module_float_literals_and_const_bitcasts,
     validate_module_expression_scopes,
 };
-use crate::rdna2::{Rdna2Detail, analyze_instructions, decode_program};
+use crate::rdna2::{Rdna2Detail, analyze_instructions, decode_program, detect_non_rdna2_container};
 use crate::rdna2_cfg::{BranchKind, ControlFlowGraph, structure_cfg};
 use crate::wave_emul::WGSL_SUBGROUPS_ENABLE;
 
@@ -862,6 +862,11 @@ pub fn translate_rdna2_to_wgsl(
     bytes: &[u8],
     options: &Rdna2TranslateOptions,
 ) -> Result<Rdna2WgslOutput, Rdna2TranslateError> {
+    if let Some(container) = detect_non_rdna2_container(bytes) {
+        return Err(Rdna2TranslateError::InvalidInput(format!(
+            "input is a {container} container, not raw RDNA2 microcode"
+        )));
+    }
     let instructions = decode_program(bytes);
     let summary = analyze_instructions(bytes, &instructions);
     let mut plan = plan_program(bytes, &summary, &instructions, options);
@@ -869,6 +874,7 @@ pub fn translate_rdna2_to_wgsl(
     let active = &instructions[..plan.active_inst_count];
     if dyn_plan.is_some() { super::dyn_heap::reserve_dyn_sgprs(&mut plan, active); }
     super::cube_array_heap::reserve_sgprs(&mut plan, active);
+    super::tex_bank_heap::reserve_sgprs(&mut plan, active);
     if plan.stage == ShaderStage::Compute
         && plan.uses_lds
         && let Some(hw_lds_bytes) = options
@@ -891,8 +897,12 @@ pub fn translate_rdna2_to_wgsl(
     let mut emitter = IrEmitter::new(&plan);
     emitter.dyn_heap = dyn_plan;
     super::cube_array_heap::init(&mut emitter, &plan, active);
+    super::tex_bank_heap::init(&mut emitter, &plan, active);
     emitter.mubuf_format_narrow_insts =
         super::mubuf_format_width::analyze_narrow_mubuf_format_insts(bytes, active, &cfg, &plan);
+    super::sbuf_idxen_stride::init_sbuf_idxen_strides(&mut emitter, &plan, active);
+    emitter.exp_compr_unpack_insts =
+        super::exp_compr_format::analyze_exp_compr_unpack(active, &cfg);
     let dynamic_rodata_ctx = dynamic_rodata_plan.map(|p| p.bind_emitter(&mut emitter));
     let real_block_count = cfg.blocks.iter().filter(|b| !b.synthetic_exit).count();
     let has_branch = active.iter().any(|inst| {
@@ -910,6 +920,8 @@ pub fn translate_rdna2_to_wgsl(
 
     let entry_point = plan.entry_point.clone();
     let dyn_plan = emitter.dyn_heap.take();
+    let sbuf_stride_plan = std::mem::take(&mut emitter.sbuf_idxen_strides);
+    let fallback_stats = emitter.fallback_stats;
     let (
         mut module,
         translated_op_count,
@@ -996,6 +1008,8 @@ pub fn translate_rdna2_to_wgsl(
     binding_pack.duplicate_bindings_folded += plan.duplicate_bindings_folded + pre_opt_dedup;
     binding_pack.cbv_merged_into_storage += cbv_merged_into_storage;
     binding_pack.uniform_promoted_to_storage += uniform_promoted_to_storage;
+    let sbuf_strides =
+        super::sbuf_idxen_stride::finalize_sbuf_strides(&sbuf_stride_plan, &bindings, ro_pack.as_ref());
     validate_emitted_bindings(&bindings, plan.stage)?;
     if dyn_heap.is_some() {
         let ro_direct = ro_pack.as_ref().map_or(0, |rp| rp.direct.len());
@@ -1112,6 +1126,7 @@ pub fn translate_rdna2_to_wgsl(
         translated_op_count,
         unsupported_op_count
     );
+    super::frag_f16_interp::write_frag_f16_interp_directive(&mut raw_wgsl, &plan.frag_f16_interp.entries);
     for comment in unsupported_comments.iter().chain(note_comments.iter()) {
         let single_line = comment.replace(['\r', '\n'], " ");
         let _ = writeln!(raw_wgsl, "{single_line}");
@@ -1119,6 +1134,9 @@ pub fn translate_rdna2_to_wgsl(
     if uses_subgroups {
         raw_wgsl.push_str(WGSL_SUBGROUPS_ENABLE);
         raw_wgsl.push_str("diagnostic(off, subgroup_uniformity);\n");
+    }
+    if plan.stage == ShaderStage::Fragment {
+        raw_wgsl.push_str("diagnostic(off, derivative_uniformity);\n");
     }
     raw_wgsl.push('\n');
     raw_wgsl.push_str(&wgsl_body);
@@ -1253,6 +1271,7 @@ pub fn translate_rdna2_to_wgsl(
         address_sources,
         ro_pack,
         st_spill,
+        sbuf_strides,
         dyn_heap,
         rt_prelude_version: if plan.rt_arena {
             Some(RT_PRELUDE_VERSION)
@@ -1270,5 +1289,6 @@ pub fn translate_rdna2_to_wgsl(
         ir_opt,
         barriers_split,
         barriers_dropped,
+        fallback_stats,
     })
 }

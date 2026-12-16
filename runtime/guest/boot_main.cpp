@@ -173,6 +173,7 @@
 #include "gpu/frame_capture.h"
 #include "gpu/small_texture_pool.h"
 #include "gpu/storage_texture_census.h"
+#include "gpu/texture_budget.h"
 #include "guest/browser_profile.h"
 #include "guest/com_bridge.h"
 #include "guest/guest_callbacks.h"
@@ -194,6 +195,9 @@
 #include "gpu/native_exec/blob_cache.h"
 #include "gpu/native_exec/live_pump.h"
 #include "gpu/native_exec/native_executor.h"
+namespace playgta6::gpu::native_exec {
+bool prewarm_compile_headroom() noexcept;
+}
 #endif
 #include "guest/input_script.h"
 #include "guest/profile_windows.h"
@@ -408,7 +412,11 @@ struct Options {
     bool test_stall = false;  // --test-stall: test seam, the boot thread hangs once the boot is active
     bool test_stall_report = false;  // --test-stall-report: also hang the report path (exit backstop, 2 s)
     bool present_pacing = true;  // O36: --no-present-pacing turns it off (benchmarks)
-    bool dynamic_descriptors = false;  // --dynamic-descriptors: BootConfig::dynamic_descriptors (default off)
+    bool dynamic_descriptors = true;   // --dynamic-descriptors / --no-dynamic-descriptors (default on)
+    bool dynamic_descriptors_explicit = false;
+    uint32_t dynamic_descriptors_mb = 2048;  // --dynamic-descriptors-mb N (lazy-grown 4x512 MiB cap, 0 = bridge default)
+    bool dynamic_descriptors_mb_explicit = false;
+    uint32_t gpu_budget_mb = 0;  // --gpu-budget-mb N (0 = native 3 GiB / 60% VRAM default; 768 MiB under --browser-profile)
     bool browser_profile = false;  // --browser-profile / PG6_BROWSER_PROFILE=1: browser-fitting values for the knobs in guest/browser_profile.h
     std::vector<std::string> flags_seen;  // every option as given, so the profile can tell an explicit flag from a default
 };
@@ -435,7 +443,7 @@ void usage() {
                  "                     [--watchdog-ms N] [--stack BYTES] [--host-stack-mb N]\n"
                  "                     [--report <file>] [--summary <file>] [--no-tls-callbacks]\n"
                  "                     [--profile-guest[=hz]] [--profile-start-ms N] [--profile-split-ms <ms>[,<ms>]]\n"
-                 "                     [--no-entry] [--quiet] [--no-fault-record] [--dump-on-fault] [--no-dump-guest-memory] [--watch-guest-va <addr>[:len]] [--probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG+OFF,MIN][:caller=ADDR]] [--probe-file FILE] [--probe-out FILE] [--hw-watch [name=]ADDR[,OFF...][:LEN]] [--hw-watch-out FILE] [--record-indirect-targets <file>] [--no-present-pacing] [--dynamic-descriptors] [--no-xmem-shared-pages] [--flush-full|--flush-crosscheck [n]]\n"
+                 "                     [--no-entry] [--quiet] [--no-fault-record] [--dump-on-fault] [--no-dump-guest-memory] [--watch-guest-va <addr>[:len]] [--probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG+OFF,MIN][:caller=ADDR]] [--probe-file FILE] [--probe-out FILE] [--hw-watch [name=]ADDR[,OFF...][:LEN]] [--hw-watch-out FILE] [--record-indirect-targets <file>] [--no-present-pacing] [--dynamic-descriptors|--no-dynamic-descriptors] [--dynamic-descriptors-mb N] [--no-xmem-shared-pages] [--flush-full|--flush-crosscheck [n]]\n"
                  "                     [--gpu-capture <file> [--gpu-capture-frames N] [--gpu-capture-payloads]\n"
                  "                      [--gpu-capture-start-ms N | --gpu-capture-start-at-script]]\n"
                  "                     [--native-pipelines] [--fence-lag] [--eager-gpu-objects]\n"
@@ -748,6 +756,19 @@ bool parse(int argc, char** argv, Options& o) {
             o.present_pacing = false;
         } else if (a == "--dynamic-descriptors") {
             o.dynamic_descriptors = true;
+            o.dynamic_descriptors_explicit = true;
+        } else if (a == "--no-dynamic-descriptors") {
+            o.dynamic_descriptors = false;
+            o.dynamic_descriptors_explicit = true;
+        } else if (a == "--dynamic-descriptors-mb" && i + 1 < argc) {
+            uint64_t mb = 0;
+            if (!parse_u64(argv[++i], mb) || mb > 4096) return false;
+            o.dynamic_descriptors_mb = static_cast<uint32_t>(mb);
+            o.dynamic_descriptors_mb_explicit = true;
+        } else if (a == "--gpu-budget-mb" && i + 1 < argc) {
+            uint64_t mb = 0;
+            if (!parse_u64(argv[++i], mb) || mb > 65536) return false;
+            o.gpu_budget_mb = static_cast<uint32_t>(mb);
         } else if (a == "--flush-full") {
             playgta6::gpu::d3d12_guest::set_flush_mode(playgta6::gpu::d3d12_guest::FlushMode::Full);
         } else if (a == "--flush-crosscheck") {
@@ -2034,7 +2055,13 @@ bool start_live_window() {
     }
     options.async_pipelines = !g_options.no_async_pipelines;
     options.pipeline_replay = g_options.pipeline_replay;
-    if (g_options.pipeline_replay_threads >= 0) options.pipeline_replay_threads = static_cast<uint32_t>(g_options.pipeline_replay_threads);
+    // Default to 0 (record-only): background pipeline replay competes with prewarm + dyn_heap for
+    // host RAM on 32 GiB systems; enable builders only when explicitly requested via --pipeline-replay-threads.
+    if (g_options.pipeline_replay_threads >= 0) {
+        options.pipeline_replay_threads = static_cast<uint32_t>(g_options.pipeline_replay_threads);
+    } else {
+        options.pipeline_replay_threads = 0;
+    }
     if (g_options.compile_concurrency >= 0) options.compile_concurrency = static_cast<int32_t>(std::min<int64_t>(g_options.compile_concurrency, 64));
     options.pipeline_wait_frame_ns = g_options.pipeline_wait_ns;
     options.pipeline_wait_fullscreen_ns = g_options.pipeline_wait_fullscreen_ns;
@@ -2701,13 +2728,39 @@ void run_boot_thread() {
     cfg.present_honor_interval = g_options.present_honor_interval;
     cfg.bink_skip = g_options.bink_skip;
     cfg.dynamic_descriptors = g_options.dynamic_descriptors;
+    if (!g_options.dynamic_descriptors_explicit) {
+        if (const char* v = std::getenv("PG6_DYNAMIC_DESCRIPTORS"); v != nullptr && v[0] != '\0') {
+            cfg.dynamic_descriptors = std::strtoul(v, nullptr, 10) != 0;
+        }
+    }
+    cfg.dynamic_descriptors_mb = g_options.dynamic_descriptors_mb;
+    if (!g_options.dynamic_descriptors_mb_explicit) {
+        if (const char* v = std::getenv("PG6_DYNAMIC_DESCRIPTORS_MB"); v != nullptr && v[0] != '\0') {
+            cfg.dynamic_descriptors_mb = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        }
+    }
+    const bool browser_profile_on =
+        g_options.browser_profile || playgta6::guest::browser_profile::env_truthy(std::getenv("PG6_BROWSER_PROFILE"));
+    if (g_options.gpu_budget_mb != 0) {
+        cfg.gpu_memory_budget_mb = g_options.gpu_budget_mb;
+        cfg.gpu_memory_budget_source = "cli";
+    } else if (const char* v = std::getenv("PG6_GPU_BUDGET_MB"); v != nullptr && v[0] != '\0') {
+        if (const uint32_t mb = static_cast<uint32_t>(std::strtoul(v, nullptr, 10)); mb != 0) {
+            cfg.gpu_memory_budget_mb = mb;
+            cfg.gpu_memory_budget_source = "env";
+        }
+    } else if (!browser_profile_on && cfg.gpu_memory_budget_mb == 0) {
+        const auto tb = gpu::resolve_texture_budget(0, nullptr, os::dedicated_video_memory_bytes(),
+                                                    gpu::kDefaultNativeMaxTextureBudgetBytes);
+        cfg.gpu_memory_budget_mb = static_cast<uint32_t>(tb.bytes >> 20);
+        cfg.gpu_memory_budget_source = tb.source;
+    }
     cfg.fence_publish_lag = g_options.fence_lag;  // run_boot applies it to the device options
     cfg.run_tls_callbacks = g_options.tls_callbacks;
     cfg.call_entry = g_options.entry;
     cfg.log_progress = !g_options.quiet;
     cfg.fault_record = g_options.fault_record;
-    cfg.browser_parity_hard_stop =
-        g_options.browser_profile || playgta6::guest::browser_profile::env_truthy(std::getenv("PG6_BROWSER_PROFILE"));
+    cfg.browser_parity_hard_stop = browser_profile_on;
     cfg.watch_guest_va = g_options.watch;
     cfg.probe_specs = g_options.probe_specs;
     cfg.probe_out = g_options.probe_specs.empty() ? std::string()
@@ -3016,11 +3069,10 @@ int main(int argc, char** argv) {
                      // --live-executor: build only while the pump is idle, so a prewarm compile never
                      // queues ahead of the title's own batches (it starved the menu-to-ingame load).
                      []() { return !g_live_started || g_live.idle(); },
-                     // ... but a busy pump still takes one build per interval while no compile (shader
-                     // worker job, async pipeline) is outstanding: the build then neither queues behind
-                     // nor delays a compile of the title's, and the warm list is not starved by a
-                     // pump that is never idle during the load.
-                     []() { return g_live_started && ne::compile_idle(); },
+                     // ... but a busy pump still takes one build per interval while the pump queue
+                     // has low backlog and the compile gate has headroom, so prewarm is not starved
+                     // for hundreds of seconds by a single giant DXC compile in flight.
+                     []() { return g_live_started && g_live.low_backlog(2) && ne::prewarm_compile_headroom(); },
                      10u
 #else
                      {}

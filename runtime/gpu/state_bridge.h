@@ -45,6 +45,7 @@
 #include <shared_mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -81,6 +82,7 @@
 #include "gpu/state_bridge_prune.h"
 #include "gpu/texture_va_lookup.h"
 #include "gpu/atomic_image_redirect.h"
+#include "gpu/sbuf_stride_table.h"
 #include "gpu/uav_draw_target.h"
 
 namespace playgta6::gpu {
@@ -250,7 +252,7 @@ struct LayoutBinding {
 
 struct GroupLayoutDesc {
     uint64_t content_id = 0;  // S6 bind group layout id (0 = not from the manifest)
-    std::vector<LayoutBinding> bindings;
+    std::vector<LayoutBinding> bindings; std::vector<sbuf_stride::Table> sbuf_stride_tables;
 };
 
 // The pipeline layout of one shader combination (S6 `pipelines` / `shaders` entry).
@@ -491,6 +493,7 @@ struct IndirectExecution {
     uint32_t work_word = 0;
     uint32_t constant_count = 0;
     IndirectRootConstant constants[kMaxIndirectRootConstants] = {};
+    bool rect_list_indexed_expand = false;  // expand DrawIndexed RECTLIST -> 6-vert DrawIndirect (kind 6)
 };
 // Commands one ExecuteIndirect emits at most (more are dropped and counted).
 inline constexpr uint32_t kMaxIndirectCommands = 256;
@@ -502,11 +505,11 @@ inline constexpr uint32_t kIndirectWindowBytes =
     kMaxIndirectCommands * 28u > indirect_split::kWindowBytes ? kMaxIndirectCommands * 28u : indirect_split::kWindowBytes;
 // Encoded size of one clamp pass (params write, pipeline, bind group, dispatch): a batch slot.
 inline constexpr uint32_t kIndirectClampSlotBytes = 120;
-// Clamp shader `p.kind` value for procedural RECTLIST 6-vertex expanded DrawIndirect (#663):
-// expands vertex_count -> (vertex_count / 3) * 6 and first_vertex -> (first_vertex / 3) * 6.
+// Clamp shader `p.kind` values for RECTLIST 6-vertex expanded DrawIndirect (4) & DrawIndexed->DrawIndirect (6).
 inline constexpr uint32_t kIndirectClampKindDrawRectListExpanded = 4u;
-// Clamp kinds (IndirectKind 0..3, the expanded rect list, indirect_split::kClampKind); one pipeline each.
-inline constexpr uint32_t kIndirectClampKinds = 6u;
+inline constexpr uint32_t kIndirectClampKindDrawIndexedRectListExpanded = 6u;
+// Clamp kinds (IndirectKind 0..3, DrawRectList 4, DispatchSplit 5, DrawIndexedRectList 6); one pipeline each.
+inline constexpr uint32_t kIndirectClampKinds = 7u;
 // Bytes the clamp pass writes per command of `kind` (the stride of the indirect packets' records).
 uint32_t indirect_output_bytes(IndirectKind kind) noexcept;
 // The clamp compute shader (entry point cs_main, workgroup size 64).
@@ -555,21 +558,19 @@ struct MeshOutputLayout {
     uint32_t vertex_words = 0;    // 4 (position) + 4 per attribute location (at most kMaxMeshAttributes)
 };
 inline constexpr uint32_t kMeshOutputGroup = 3;
-// The runtime's mesh output buffer: every mesh dispatch writes it from offset 0 (GPU-ordered).
-inline constexpr uint64_t kMeshOutputBytes = 32ull << 20;
+// Runtime mesh output ring: 128 MiB (WebGPU 1.0 min maxStorageBufferBindingSize; ~4,096 groups @ 32 KiB).
+inline constexpr uint64_t kMeshOutputBytes = 128ull << 20;
 bool valid_mesh_output_layout(const MeshOutputLayout& layout) noexcept;
 uint32_t mesh_group_record_words(const MeshOutputLayout& layout) noexcept;
-// Groups (x * y * z) one mesh dispatch runs at most: what fits in the output buffer, at most kMaxIndirectWorkgroups.
 uint32_t mesh_max_groups(const MeshOutputLayout& layout) noexcept;
-// The pack key of a mesh stage's compute translation.
 inline constexpr uint64_t kMeshComputeKeySalt = 0x4d53435300000000ull;  // "MSCS"
 constexpr uint64_t mesh_compute_pack_key(uint64_t mesh_stage_key) noexcept {
     return mesh_stage_key ^ kMeshComputeKeySalt;
 }
-// The runtime vertex shader of a mesh draw (entry point vs_main) and the shader identity it is
-// registered under (one per output layout).
-std::string mesh_draw_vertex_wgsl(const MeshOutputLayout& layout, const MeshInterstageRemap* remap = nullptr);
-uint64_t mesh_draw_vertex_identity(const MeshOutputLayout& layout, const MeshInterstageRemap* remap = nullptr) noexcept;
+// Bitmask of `@location(a)` inputs expecting `@interpolate(flat)` in a fragment WGSL module.
+uint32_t extract_ps_flat_location_mask(std::string_view ps_wgsl);
+std::string mesh_draw_vertex_wgsl(const MeshOutputLayout& layout, const MeshInterstageRemap* remap = nullptr, uint32_t flat_mask = 0u);
+uint64_t mesh_draw_vertex_identity(const MeshOutputLayout& layout, const MeshInterstageRemap* remap = nullptr, uint32_t flat_mask = 0u) noexcept;
 class MeshPipelineState;
 
 struct ViewRecord {
@@ -818,7 +819,7 @@ private:
         std::vector<GpuBindGroupLayoutEntry> entries;
         std::vector<d3d::ShaderBinding> joins;  // same order as entries
         // The emitted GpuBindGroupLayoutEntry list: one per binding (arrays not expanded).
-        std::vector<GpuBindGroupLayoutEntry> layout_entries;
+        std::vector<GpuBindGroupLayoutEntry> layout_entries; std::vector<sbuf_stride::Table> sbuf_stride_tables;
         bind_group_hot_meta::LayoutHotMeta hot_meta{};
         bool emitted = false, emitted_by_prewarm = false, runtime_owned = false, from_manifest = false;
     };
@@ -1198,7 +1199,7 @@ private:
     // Returns the sampler id for `desc`, emitting CreateSampler2 on first use.
     uint32_t intern_sampler(const d3d::SamplerDesc& desc, CommandEncoder& encoder, uint64_t* diagnostics);
     // Root constant ring buffer id; emits its CreateBuffer on first use.
-    uint32_t ensure_root_constant_ring(CommandEncoder& encoder);
+    uint32_t ensure_root_constant_ring(CommandEncoder& encoder); uint32_t ensure_sbuf_stride_pool(CommandEncoder& encoder); sbuf_stride::DevicePool& sbuf_stride_pool() noexcept { return sbuf_stride_pool_; }
     // Shared (0,0,0,1) vertex buffer for attributes no input element feeds (G62); created on first use.
     uint32_t ensure_default_vertex_buffer(CommandEncoder& encoder);
     // Reserves `bytes` (256-byte aligned start) in the ring and returns the offset; `lap` (optional)
@@ -1437,8 +1438,8 @@ private:
         pso::GraphicsPipelineKey graphics{};
     };
     std::unordered_map<uint32_t, PrewarmBuilt> prewarm_pipelines_;  // pipeline id -> its prewarm build, until the title reaches it
-    uint32_t ring_buffer_id_ = 0;
-    std::atomic<uint32_t> ring_buffer_id_cached_{0};
+    uint32_t ring_buffer_id_ = 0; uint32_t sbuf_stride_pool_id_ = 0;
+    std::atomic<uint32_t> ring_buffer_id_cached_{0}; std::atomic<uint32_t> sbuf_stride_pool_id_cached_{0}; sbuf_stride::DevicePool sbuf_stride_pool_;
     uint32_t default_vertex_buffer_id_ = 0;
     std::atomic<uint32_t> default_vertex_buffer_id_cached_{0};
     AtomicRingCursor ring_cursor_;
@@ -1983,7 +1984,7 @@ private:
     void flush_st_spill();
     std::vector<std::pair<uint64_t, uint64_t>> rt_ranges_;
     d3d::BindGroupCache ro_pack_resolve_cache_;
-    std::vector<ro_pack::ResolvedEntry> ro_pack_resolved_scratch_;
+    std::vector<ro_pack::ResolvedEntry> ro_pack_resolved_scratch_; std::vector<uint32_t> ro_pack_strides_; sbuf_stride::WrittenMask sbuf_stride_written_; bool bind_sbuf_stride_entry(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::CachedBindGroup& cached, uint32_t binding, CommandEncoder& side, GpuBindGroupEntry2* out);
     ro_pack::PackPlan ro_pack_plan_scratch_;
     ro_pack_direct::Scratch ro_direct_scratch_;
     std::vector<uint32_t> ro_pack_pin_scratch_;

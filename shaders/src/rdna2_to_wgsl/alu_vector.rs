@@ -951,9 +951,10 @@ impl IrEmitter {
                     Some(csrc) => {
                         let cu = self.read_src_u32(csrc, literal);
                         let zero = self.lit_u32(0);
+                        let lane_u = self.slice_const_wave_bitmask(cu, zero).unwrap_or(cu);
                         self.emit_expr(Expression::Binary {
                             op: BinaryOperator::NotEqual,
-                            left: cu,
+                            left: lane_u,
                             right: zero,
                         })
                     }
@@ -1429,23 +1430,13 @@ impl IrEmitter {
                 self.store_vgpr_f32(vdst, out);
                 true
             }
-            // v_cvt_pkrtz_f16_f32: pack2x16float(vec2<f32>(src0, src1))
+            // v_cvt_pkrtz_f16_f32: RTZ f32->f16 pack (saturates finite |x|>65504 to ±65504, preserves ±Inf/NaN/-0.0)
             0x2F => {
                 let a_raw = self.read_src_f32(src0, literal, abs0, neg0);
                 let b_raw = self.read_src_f32(src1, literal, abs1, neg1);
                 let a = self.apply_float_out_mods(a_raw, omod, clamp);
                 let b = self.apply_float_out_mods(b_raw, omod, clamp);
-                let pair = self.emit_expr(Expression::Compose {
-                    ty: self.types.vec2_f32_ty,
-                    components: vec![a, b],
-                });
-                let packed = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Pack2x16float,
-                    arg: pair,
-                    arg1: None,
-                    arg2: None,
-                    arg3: None,
-                });
+                let packed = self.emit_cvt_pkrtz_f16_f32(a, b);
                 self.store_vgpr_u32(vdst, packed);
                 true
             }
@@ -2575,6 +2566,8 @@ impl IrEmitter {
             // v_interp_p1ll_f16 (0x342), v_interp_p1lv_f16 (0x343), v_interp_p2_f16 (0x35A):
             // GFX10.3 VOP3 16-bit fragment attribute interpolation.
             // src0 packs {high[8], attrchan[7:6], attr[5:0]}; op_sel[3] selects dst lo/hi f16 half on p2.
+            // Each f16 channel is unpacked to f32 before rasterization (`// pg6_f16_interp: ...`)
+            // so hardware interpolation operates on smooth f32 values rather than raw fp16x2 bits.
             0x342 | 0x343 | 0x35A => {
                 if self.stage != ShaderStage::Fragment {
                     return false;
@@ -2585,7 +2578,12 @@ impl IrEmitter {
                 let (attr, attrchan, high) = decode_vop3_interp_attr(src0);
                 let clamped_attr = attr % MAX_INTER_STAGE_LOCATIONS;
                 let chan = attrchan & 0x3;
-                let Some(&member_idx) = self.frag_attr_member_index.get(&clamped_attr) else {
+                let (dst_loc, dst_chan) = self
+                    .frag_f16_slot_map
+                    .get(&(clamped_attr, chan, high))
+                    .copied()
+                    .unwrap_or((clamped_attr, chan));
+                let Some(&member_idx) = self.frag_attr_member_index.get(&dst_loc) else {
                     return false;
                 };
                 let frag_in = self.raw_expr(Expression::FunctionArgument(arg_idx));
@@ -2593,42 +2591,10 @@ impl IrEmitter {
                     base: frag_in,
                     index: member_idx,
                 });
-                let comp = self.emit_expr(Expression::AccessIndex {
+                let val = self.emit_expr(Expression::AccessIndex {
                     base: attr_vec,
-                    index: u32::from(chan),
+                    index: u32::from(dst_chan),
                 });
-                let val = if high {
-                    let bits = self.bitcast_f32_to_u32(comp);
-                    let pair = self.emit_expr(Expression::Math {
-                        fun: MathFunction::Unpack2x16float,
-                        arg: bits,
-                        arg1: None,
-                        arg2: None,
-                        arg3: None,
-                    });
-                    self.emit_expr(Expression::AccessIndex {
-                        base: pair,
-                        index: 1,
-                    })
-                } else if self
-                    .frag_attr_f16_high_channels
-                    .contains(&(clamped_attr, chan))
-                {
-                    let bits = self.bitcast_f32_to_u32(comp);
-                    let pair = self.emit_expr(Expression::Math {
-                        fun: MathFunction::Unpack2x16float,
-                        arg: bits,
-                        arg1: None,
-                        arg2: None,
-                        arg3: None,
-                    });
-                    self.emit_expr(Expression::AccessIndex {
-                        base: pair,
-                        index: 0,
-                    })
-                } else {
-                    comp
-                };
                 let out = self.apply_float_out_mods(val, omod, clamp);
                 if op == 0x35A {
                     if (op_sel & 0x8) != 0 {
@@ -3099,7 +3065,10 @@ impl IrEmitter {
                 } else {
                     let local_idx = self.emit_compute_local_index();
                     let lane = self.emit_bin(BinaryOperator::And, local_idx, mask63);
-                    if self.subgroups_active() || use_workgroup_lane {
+                    if self.subgroups_active()
+                        || use_workgroup_lane
+                        || (src0 <= 105 && self.is_wave_bitmask_ssrc(src0 as u8, false))
+                    {
                         lane
                     } else {
                         // Without subgroups a lane mask (`v_cmp`, ballot) is this lane's own bit at

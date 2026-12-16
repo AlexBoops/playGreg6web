@@ -14,6 +14,7 @@
 #include "gpu/bind_group_trace.h"
 #include "gpu/bind_group_create_log.h"
 #include "gpu/cube_array_heap.h"
+#include "gpu/tex_bank_heap.h"
 #include "gpu/depth_twin_helpers.h"
 #include "gpu/dyn_index_join.h"
 #include "gpu/empty_pass_elision.h"
@@ -95,7 +96,7 @@ uint64_t hash_shader_binding(uint64_t seed, const d3d::ShaderBinding& b) noexcep
     h = hash_combine64(h, (static_cast<uint64_t>(b.register_class) << 32) | b.shader_register);
     h = hash_combine64(h, (uint64_t{b.register_space} << 32) | (b.root_constants ? 1u : 0u) |
                               (b.inline_sampler ? 2u : 0u) | (b.allow_any_readonly_buffer ? 4u : 0u) |
-                              (b.root_len_phase ? 8u : 0u) | (b.cube_array_lut ? 16u : 0u) |
+                              (b.root_len_phase ? 8u : 0u) | (b.cube_array_lut ? 16u : 0u) | (b.sbuf_stride_table ? 32u : 0u) |
                               (static_cast<uint64_t>(b.heap) << 8) |
                               (static_cast<uint64_t>(b.heap_index_source) << 16) |
                               (static_cast<uint64_t>(b.unresolved_reason) << 24));
@@ -301,9 +302,8 @@ void StateBridgeDevice::register_texture(uint32_t resource_id, const TextureInfo
             textures_by_va_.add_or_promote(info.gpu_va, resource_id);
         }
     }
-    if (affects_cube_heap) {
-        cube_array_heap::CubeHeapRegistry::global().invalidate_placed_scan();
-    }
+    if (affects_cube_heap) cube_array_heap::CubeHeapRegistry::global().invalidate_placed_scan();
+    if (info.depth_or_array_size > 1u) tex_bank_heap::TexBankHeapRegistry::global().invalidate_placed_scan();
     if (replaced) {
         retire_epoch_.fetch_add(1, std::memory_order_acq_rel);
         {
@@ -445,12 +445,13 @@ void StateBridgeDevice::unregister_resources_quiet(std::span<const uint32_t> res
     }
     // Each lock once and each object map walked once for the whole batch (#2419): an LRU reclaim
     // unregisters up to a few thousand textures, and a walk of every map per texture was its cost.
-    bool retired_cube_texture = false;
+    bool retired_cube_texture = false, retired_any_texture = false;
     {
         std::unique_lock lock(resources_mutex_);
         for (const uint32_t resource_id : ids) {
             bool known = false;
             if (auto it = textures_.find(resource_id); it != textures_.end()) {
+                retired_any_texture = true;
                 if (it->second.depth_or_array_size >= 6u) retired_cube_texture = true;
                 textures_by_va_.remove(it->second.gpu_va, resource_id);
                 textures_.erase(it);
@@ -470,6 +471,7 @@ void StateBridgeDevice::unregister_resources_quiet(std::span<const uint32_t> res
     }
     if (retired_cube_texture) {
         cube_array_heap::CubeHeapRegistry::global().invalidate_placed_scan();
+        tex_bank_heap::TexBankHeapRegistry::global().invalidate_placed_scan();
     }
     {
         std::lock_guard lock(retire_mutex_);
@@ -1509,6 +1511,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
         record->header.content_id = group_modified[gi] != 0 ? 0 : g.content_id;
         record->from_manifest = g.content_id != 0;
         record->header.entry_count = static_cast<uint32_t>(record->layout_entries.size());
+        record->sbuf_stride_tables = g.sbuf_stride_tables;
 
         uint64_t ghash = hash_combine64(splitmix64(record->header.content_id), record->header.flags);
         ghash = hash_combine64(ghash, record->layout_entries.size());
@@ -1517,9 +1520,8 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
                 ghash, fnv1a_hash64(record->layout_entries.data(),
                                     record->layout_entries.size() * sizeof(GpuBindGroupLayoutEntry)));
         }
-        for (const d3d::ShaderBinding& j : record->joins) {
-            ghash = hash_shader_binding(ghash, j);
-        }
+        for (const d3d::ShaderBinding& j : record->joins) { ghash = hash_shader_binding(ghash, j); }
+        if (!record->sbuf_stride_tables.empty()) ghash = sbuf_stride::hash_tables(ghash, record->sbuf_stride_tables);
         record->content_hash = ghash;
 
         GroupLayoutRecord* found = nullptr;
@@ -1536,7 +1538,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
                     const bool same_joins = std::equal(
                         existing->joins.begin(), existing->joins.end(), record->joins.begin(),
                         [](const d3d::ShaderBinding& a, const d3d::ShaderBinding& b) { return d3d::same_join(a, b); });
-                    if (same_joins) {
+                    if (same_joins && existing->sbuf_stride_tables == record->sbuf_stride_tables) {
                         found = existing;
                         break;
                     }
@@ -4727,7 +4729,7 @@ void CommandListBridge::drain_invalidations_locked(bool include_budget_evictions
     std::vector<uint32_t> retired_bgs;
     if (!resources.empty() || !views.empty()) {
         invalidate_resources_locked(resources, views, &retired_bgs);
-        ro_pack_resolve_cache_.clear(nullptr);
+        ro_pack_resolve_cache_.clear(nullptr); ro_pack_strides_.clear(); sbuf_stride_written_.reset();
         st_spill_resolve_cache_.clear(nullptr);
     }
     if (!budget_evictions.empty()) {
@@ -5088,7 +5090,7 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
     prune::clear_and_trim_vector(dispatch_written_, prune::kCmdListEntryFloor);
     dyn_list_serial_ = 0;
     prune::clear_and_trim_vector(rt_ranges_, prune::kCmdListEntryFloor);
-    ro_pack_resolve_cache_.clear(nullptr);
+    ro_pack_resolve_cache_.clear(nullptr); ro_pack_strides_.clear(); sbuf_stride_written_.reset();
     st_spill_resolve_cache_.clear(nullptr);
     pending_st_spill_active_ = false;
     pending_st_spill_slice_ = {};
@@ -7444,6 +7446,7 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
             break;
         case d3d::BindResourceKind::Null:
             out.resource_type = resource_type_for_layout(layout.type);
+            if (group.joins[i].sbuf_stride_table) { bind_sbuf_stride_entry(group, cached, group.entries[i].binding, side, &out); break; }
             if (!group.joins[i].cube_array_lut && !try_relocate_raw_root_descriptor(
                     e, layout, device_.options(), &out,
                     [&](bool storage, uint64_t va, uint64_t sz, uint64_t bind_sz, uint32_t id, uint64_t off) {
@@ -8111,7 +8114,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     }
     device_.ensure_layout_emitted(layout, encoder_);
     const size_t entry_count = layout->ro_pack_entries.size();
-    ro_pack_resolved_scratch_.assign(entry_count, ro_pack::ResolvedEntry{});
+    ro_pack_resolved_scratch_.assign(entry_count, ro_pack::ResolvedEntry{}); ro_pack_strides_.assign(entry_count, 0u);
 
     auto map_entry = [&](size_t idx, const d3d::BindGroupEntry& e) -> ro_pack::ResolvedEntry {
         const GpuBindGroupLayoutEntry& le = layout->ro_pack_entries[idx].entry;
@@ -8178,7 +8181,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
         if (lookup.status == d3d::Status::Ok && lookup.bind_group != nullptr) {
             const size_t n = std::min(entry_count, lookup.bind_group->entries.size());
             for (size_t k = 0; k < n; ++k) {
-                ro_pack_resolved_scratch_[k] = map_entry(k, lookup.bind_group->entries[k]);
+                ro_pack_resolved_scratch_[k] = map_entry(k, lookup.bind_group->entries[k]); ro_pack_strides_[k] = sbuf_stride::entry_stride(lookup.bind_group->entries[k]);
             }
         } else if (lookup.status == d3d::Status::RootArgumentNotSet) {
             // Partial root arguments bound: resolve set parameters individually; unset slots stay (0, 0).
@@ -8253,7 +8256,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
                         }
                     }
                 }
-                ro_pack_resolved_scratch_[k] = map_entry(k, be);
+                ro_pack_resolved_scratch_[k] = map_entry(k, be); ro_pack_strides_[k] = sbuf_stride::entry_stride(be);
             }
         }
     }
@@ -9411,6 +9414,8 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
     const size_t size_before = encoder_.size();
     const uint32_t clamp_kind = (e.kind == IndirectKind::Draw && rect_list_expand)
                                     ? kIndirectClampKindDrawRectListExpanded
+                                : (e.kind == IndirectKind::DrawIndexed && e.rect_list_indexed_expand)
+                                    ? kIndirectClampKindDrawIndexedRectListExpanded
                                 : split_slots != 0 ? indirect_split::kClampKind
                                                    : static_cast<uint32_t>(e.kind);
     const StateBridgeDevice::IndirectClamp clamp = device_.indirect_clamp(encoder_, clamp_kind);
@@ -9559,7 +9564,8 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
     const uint32_t record = e.kind == IndirectKind::DrawIndexed                                        ? 20u
                             : e.kind == IndirectKind::Dispatch || e.kind == IndirectKind::DispatchMesh ? 12u
                                                                                                        : 16u;
-    const uint32_t out_record = indirect_output_bytes(e.kind);
+    const uint32_t out_record =
+        (e.kind == IndirectKind::DrawIndexed && e.rect_list_indexed_expand) ? 16u : indirect_output_bytes(e.kind);
     const auto skip = [&](IndirectSkipReason reason) {
         last_indirect_skip_ = reason;
         ++stats_.indirect_skipped;
@@ -9719,7 +9725,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
             prepare_failure = IndirectSkipReason::BridgeRenderPrepareFailed;
             return false;
         }
-        apply_input_assembler(e.kind == IndirectKind::DrawIndexed);
+        apply_input_assembler(e.kind == IndirectKind::DrawIndexed && !e.rect_list_indexed_expand);
         return true;
     };
     const auto finish_compute_dispatch = [&]() {
@@ -9761,7 +9767,8 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
         }
     };
     if (e.kind != IndirectKind::Dispatch) {
-        opcode = e.kind == IndirectKind::DrawIndexed ? GpuOpcode::DrawIndexedIndirect : GpuOpcode::DrawIndirect;
+        opcode = (e.kind == IndirectKind::DrawIndexed && !e.rect_list_indexed_expand) ? GpuOpcode::DrawIndexedIndirect
+                                                                                       : GpuOpcode::DrawIndirect;
     }
     // Xbox DI_PT_RECTLIST (topology 17) has no WebGPU equivalent: prepare the render pipeline as
     // TriangleList (matching prepare_mesh_draw and avoiding PipelineDiag::InvalidEnumValue) and

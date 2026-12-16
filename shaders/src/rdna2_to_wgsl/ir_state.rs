@@ -163,9 +163,9 @@ pub(super) struct IrEmitter {
     pub(super) helper_rt_vec2_f32: Option<Handle<Function>>,
     pub(super) helper_pg6_load32: Option<Handle<Function>>,
     pub(super) helper_pg6_bvh_intersect: Option<Handle<Function>>,
-    pub(super) dyn_heap: Option<super::dyn_heap::DynHeapPlan>,
-    pub(super) cube_array_heap: Option<super::cube_array_heap::CubeArrayHeapPlan>,
-    pub(super) mubuf_format_narrow_insts: BTreeMap<usize, u8>,
+    pub(super) dyn_heap: Option<super::dyn_heap::DynHeapPlan>, pub(super) cube_array_heap: Option<super::cube_array_heap::CubeArrayHeapPlan>, pub(super) tex_bank_heap: Option<super::tex_bank_heap::TexBankHeapPlan>,
+    pub(super) mubuf_format_narrow_insts: BTreeMap<usize, u8>, pub(super) sbuf_idxen_strides: super::sbuf_idxen_stride::SbufStridePlan,
+    pub(super) exp_compr_unpack_insts: BTreeMap<usize, super::exp_compr_format::ComprExportUnpack>,
     pub(super) vgpr_locals: BTreeMap<u8, Handle<LocalVariable>>,
     pub(super) sgpr_locals: BTreeMap<u8, Handle<LocalVariable>>,
     /// Dedicated per-`(vgpr, lane)` `u32` locals for lossless `v_writelane_b32`/`v_readlane_b32` SGPR spills.
@@ -223,7 +223,7 @@ pub(super) struct IrEmitter {
     pub(super) frag_sample_index_arg: Option<u32>,
     pub(super) frag_inputs: FragInputPlan,
     pub(super) frag_attr_member_index: BTreeMap<u8, u32>,
-    pub(super) frag_attr_f16_high_channels: BTreeSet<(u8, u8)>,
+    pub(super) frag_f16_slot_map: BTreeMap<(u8, u8, bool), (u8, u8)>,
     pub(super) active_sdwa_src0: Option<SdwaOperand>,
     pub(super) active_sdwa_src1: Option<SdwaOperand>,
     pub(super) active_dpp_src0_u32: Option<Handle<Expression>>,
@@ -239,8 +239,8 @@ pub(super) struct IrEmitter {
     pub(super) translated_op_count: usize,
     pub(super) unsupported_op_count: usize,
     pub(super) unsupported_comments: Vec<String>,
-    /// Sanitized informational comments for ops translated as deliberate no-ops.
-    pub(super) note_comments: Vec<String>,
+    /// Sanitized informational comments for ops translated as deliberate no-ops, plus fallback stats.
+    pub(super) note_comments: Vec<String>, pub(super) fallback_stats: super::frag_quad_rgb9e5::TranslateFallbackStats,
 }
 
 pub(super) fn align_up(value: u32, align: u32) -> u32 {
@@ -1866,7 +1866,7 @@ impl IrEmitter {
             helper_rt_vec2_f32: None,
             helper_pg6_load32: None,
             helper_pg6_bvh_intersect: None,
-            dyn_heap: None, cube_array_heap: None, mubuf_format_narrow_insts: BTreeMap::new(),
+            dyn_heap: None, cube_array_heap: None, tex_bank_heap: None, mubuf_format_narrow_insts: BTreeMap::new(), sbuf_idxen_strides: Default::default(), exp_compr_unpack_insts: BTreeMap::new(),
             vgpr_locals,
             sgpr_locals,
             lane_spill_locals,
@@ -1898,7 +1898,7 @@ impl IrEmitter {
             frag_sample_index_arg,
             frag_inputs: plan.frag_inputs.clone(),
             frag_attr_member_index,
-            frag_attr_f16_high_channels: plan.frag_attr_f16_high_channels.clone(),
+            frag_f16_slot_map: plan.frag_f16_interp.slot_map.clone(),
             active_sdwa_src0: None,
             active_sdwa_src1: None,
             active_dpp_src0_u32: None,
@@ -1912,7 +1912,7 @@ impl IrEmitter {
             translated_op_count: 0,
             unsupported_op_count: 0,
             unsupported_comments: Vec::new(),
-            note_comments: Vec::new(),
+            note_comments: Vec::new(), fallback_stats: Default::default(),
         };
 
         emitter.emit_prologue();

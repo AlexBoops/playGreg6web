@@ -129,27 +129,49 @@ void prewarm_host_start(PrewarmBuilder builder) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         PrewarmTask task{};
+        const uint32_t effective_burst = b.busy_burst != 0u ? b.busy_burst : 1u;
+        // In live full-pipeline mode (both build_pipeline and may_build set on a v2 list), drain
+        // only reached full pipelines so unreached tail entries and module-only stubs never waste
+        // compile slots or live-pump packets (save_warm_list() still preserves kept_unreached).
+        const bool live_full_reached_only =
+            static_cast<bool>(b.build_pipeline) && static_cast<bool>(b.may_build) &&
+            pipeline_prewarm().has_full_entries();
+        uint32_t busy_burst_remaining = 0u;
         std::chrono::steady_clock::time_point last_busy_build{};
+        bool have_busy_build = false;
         bool busy_build = false;
         while (!g_stop) {
             busy_build = false;
             if (b.may_build && !b.may_build()) {
-                const auto y0 = std::chrono::steady_clock::now();
-                const auto interval = std::chrono::milliseconds(b.busy_interval_ms);
-                while (!g_stop) {
-                    if (b.may_build()) break;
-                    if (b.may_build_busy && std::chrono::steady_clock::now() - last_busy_build >= interval &&
-                        b.may_build_busy()) {
-                        busy_build = true;
-                        break;
+                if (busy_burst_remaining > 0u && b.may_build_busy && b.may_build_busy()) {
+                    busy_build = true;
+                    --busy_burst_remaining;
+                } else {
+                    busy_burst_remaining = 0u;
+                    const auto y0 = std::chrono::steady_clock::now();
+                    const auto interval = std::chrono::milliseconds(b.busy_interval_ms);
+                    while (!g_stop) {
+                        if (b.may_build()) break;
+                        const auto now = std::chrono::steady_clock::now();
+                        const bool ready_interval = !have_busy_build || (now - last_busy_build >= interval);
+                        if (b.may_build_busy && ready_interval && b.may_build_busy()) {
+                            busy_build = true;
+                            busy_burst_remaining = effective_burst > 1u ? (effective_burst - 1u) : 0u;
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    g_yield_ns += static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - y0)
+                            .count());
+                    if (g_stop) break;
                 }
-                g_yield_ns += static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - y0).count());
-                if (g_stop) break;
+            } else {
+                busy_burst_remaining = 0u;
             }
-            if (pipeline_prewarm().take(&task, 1) == 0) break;  // queue drained
+            const size_t taken = live_full_reached_only ? pipeline_prewarm().take_full_reached(&task, 1)
+                                                        : pipeline_prewarm().take(&task, 1);
+            if (taken == 0) break;  // queue drained
             const auto t0 = std::chrono::steady_clock::now();
             PrewarmBuild result;
             const PrewarmDetail detail = pipeline_prewarm().detail_of(task.id);
@@ -162,7 +184,10 @@ void prewarm_host_start(PrewarmBuilder builder) {
             const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now() - t0).count();
             if (busy_build) {
-                last_busy_build = std::chrono::steady_clock::now();
+                if (busy_burst_remaining == 0u) {
+                    last_busy_build = (effective_burst == 1u) ? std::chrono::steady_clock::now() : t0;
+                    have_busy_build = true;
+                }
                 ++g_busy_builds;
             }
             if (result == PrewarmBuild::Lost) {
