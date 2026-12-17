@@ -85,9 +85,9 @@ void NativeExecutor::Impl::trim_alias_scratch(bool include_tex_pool) {
     const AliasScratchPolicy policy = alias_scratch_effective_policy(
         live_before, options.alias_scratch_soft_budget_bytes, options.alias_scratch_idle_frames, alloc_bytes);
     AliasScratchContentCache& sc_cache = alias_scratch_contents_for(this);
-    const size_t evicted = alias_scratch_pool.trim_idle(frame_count, policy, [&](wgpu::Buffer& buf) {
-        if (buf) { sc_cache.erase(buf.Get()); buf.Destroy(); }
-    });
+    const size_t evicted = alias_scratch_pool.trim_idle_prefer_uncached(
+        frame_count, policy, [&](const wgpu::Buffer& b) { return sc_cache.is_live_global(b.Get()); },
+        [&](wgpu::Buffer& buf) { if (buf) { sc_cache.erase(buf.Get()); buf.Destroy(); } });
     uint64_t buf_freed = 0;
     if (evicted > 0) {
         alias_kernel_groups.clear();
@@ -407,11 +407,9 @@ void NativeExecutor::Impl::alias_restore_state(Encoder& e, const std::vector<Ali
 
 // After a dispatch that ran on twin scratch buffers / textures: fold changed words / texels back.
 void NativeExecutor::Impl::alias_post_dispatch(Encoder& e) {
+    bool restored = false;
     if (!alias_merges.empty() || !alias_tex_merges.empty()) {
-        if (!e.cpass) {
-            alias_merges.clear();
-            alias_tex_merges.clear();
-        } else {
+        if (!e.cpass) { alias_merges.clear(); alias_tex_merges.clear(); } else {
             auto& wt = alias_scratch_contents_for(this).write_tracker();
             for (const AliasMerge& m : alias_merges) {
                 alias_run_kernel(
@@ -464,12 +462,11 @@ void NativeExecutor::Impl::alias_post_dispatch(Encoder& e) {
                 if (e.seg_open && e.seg_hash != seg_prev)
                     e.seg_switch(seg_prev, d3d12_guest::GpuPassKind::Compute);
             }
-            alias_merges.clear();
-            alias_tex_merges.clear();
-            e.alias_replaced = 0;
-            alias_restore_state(e, {});
+            alias_merges.clear(); alias_tex_merges.clear(); e.alias_replaced = 0;
+            alias_restore_state(e, {}); restored = true;
         }
     }
+    restore_alias_spec_pipe_if_active(this, e, restored);
     alias_scratch_pool.end_dispatch();
 }
 
@@ -497,8 +494,7 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
         const auto& sg = e.cbound[g];
         if (!sg.group) continue;
         auto sit = e.subst_bg_infos.find(sg.group.Get());
-        const BgInfo* infop =
-            sit != e.subst_bg_infos.end() && sit->second->group.Get() == sg.group.Get() ? sit->second.get() : nullptr;
+        const BgInfo* infop = sit != e.subst_bg_infos.end() && sit->second->group.Get() == sg.group.Get() ? sit->second.get() : nullptr;
         if (!infop) {
             auto it = bg_infos.find(sg.group.Get());
             if (it == bg_infos.end() || it->second->group.Get() != sg.group.Get()) continue;
@@ -511,11 +507,14 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
             ab.buffer = reinterpret_cast<uint64_t>(b.buffer.Get());
             ab.group = g;
             ab.binding = b.binding;
-            ab.offset = b.offset + (b.dyn_rank >= 0 && static_cast<size_t>(b.dyn_rank) < sg.offsets.size()
-                                        ? sg.offsets[static_cast<size_t>(b.dyn_rank)]
-                                        : 0);
-            ab.size = b.size;
+            const uint64_t dyn_off = b.dyn_rank >= 0 && static_cast<size_t>(b.dyn_rank) < sg.offsets.size()
+                                         ? sg.offsets[static_cast<size_t>(b.dyn_rank)]
+                                         : 0;
+            ab.offset = b.offset + dyn_off;
+            const uint64_t btot = b.buffer ? b.buffer.GetSize() : 0;
+            ab.size = (btot > ab.offset) ? std::min(b.size, btot - ab.offset) : b.size;
             ab.writable = b.writable;
+            ab.never_written = b.writable && acc && acc->of(g, b.binding) == BindingAccess::Read;
             any_writable = any_writable || b.writable;
             bs.push_back(ab);
             refs.push_back({g, i, &info});
@@ -561,6 +560,7 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
     alias_scratch_pool.begin_dispatch();
     for (auto& kv : alias_tex_used) kv.second = 0;
     std::vector<AliasSwap> swaps;
+    wgpu::ComputePipeline spec_pipe = try_specialize_alias_merge_compute<Impl, Encoder, wgpu::ComputePipeline, wgpu::Buffer>(this, e, bs, refs, plan, swaps);
 
     // Texture twins (read-only copies + dual-writer cur/base pairs): CopyTextureToTexture needs the
     // pass closed, then the pass is re-opened.
@@ -682,14 +682,12 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
         uint64_t words;
         if (fit_words(c, &words)) copyable.push_back(c);
     }
-    const std::vector<SharedCopy> shared = plan_shared_copies(bs, copyable, storage_offset_align);
+    const std::vector<uint8_t> write_ov = compute_alias_write_overlaps(bs);
+    const std::vector<SharedCopy> shared = plan_shared_copies(bs, copyable, storage_offset_align, &write_ov);
     const bool share = alias_share_env >= 0 ? alias_share_env == 1 : options.alias_share_copies;
     std::vector<SharedCopy> runs;
-    if (share) {
-        runs = shared;
-    } else {
-        for (size_t c : copyable) runs.push_back({bs[c].buffer, bs[c].offset, bs[c].size, {c}, {0}});
-    }
+    if (share) { runs = shared; }
+    else { for (size_t c : copyable) runs.push_back({bs[c].buffer, bs[c].offset, bs[c].size, {c}, {0}}); }
     for (const SharedCopy& sc : shared)
         for (size_t m = 1; m < sc.members.size(); ++m) {
             ++stats.storage_alias_shareable;
@@ -697,6 +695,7 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
         }
     alias_snaps.clear();
     AliasScratchContentCache& scratch_contents = alias_scratch_contents_for(this);
+    const uint64_t pipe_hash = e.active_compute ? compute_timing_key(*e.active_compute) : 0;
     bool all_groups_tracked = true;
     for (uint32_t g = 0; g < Encoder::kBindSlots; ++g)
         if ((e.want_mask >> g & 1u) && !e.want[g].usage && scratch_contents.is_untracked_bg(e.want[g].group.Get())) {
@@ -707,34 +706,31 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
         const BgBufInfo& lb = refs[lead].info->bufs[refs[lead].buf];
         const uint64_t words = sc.size / 4, copy_bytes = words * 4;
         wgpu::Buffer scratch;
-        uint64_t rel_off = 0;
+        uint64_t rel_off = 0, rw_off = 0, rw_size = 0;
         const bool reuse_hit =
             all_groups_tracked &&
             alias_scratch_pool.try_borrow_matching(
                 copy_bytes, frame_count,
                 [&](const wgpu::Buffer& b) {
-                    return scratch_contents.match_slice_global(b.Get(), lb.buffer.Get(), sc.offset, copy_bytes, align,
-                                                               &rel_off);
+                    return scratch_contents.match_slice_global(b.Get(), lb.buffer.Get(), sc.offset, copy_bytes, align, &rel_off);
                 },
                 &scratch);
-        bool cur_writes_overlap = false;
-        for (const AliasBinding& ab : bs) {
-            if (!ab.writable || (acc && acc->of(ab.group, ab.binding) != BindingAccess::Written)) continue;
-            if (ab.buffer == sc.buffer && ab.offset < sc.offset + copy_bytes && sc.offset < ab.offset + ab.size) {
-                cur_writes_overlap = true; break;
-            }
-        }
+        const bool cur_writes_overlap = find_alias_writer_range(bs, sc.buffer, sc.offset, copy_bytes, &rw_off, &rw_size);
+        const AliasCopyHotKey hot_key{pipe_hash, lb.buffer_id, sc.offset, copy_bytes, rw_off, rw_size};
         const AliasCopyKey key{sc.buffer, sc.offset, sc.size};
         if (reuse_hit) {
             ++stats.storage_alias_cache_hits;
             stats.storage_alias_cache_hit_bytes += copy_bytes;
+            scratch_contents.histogram().record(hot_key, copy_bytes, AliasCopyOutcome::Hit);
             if (cur_writes_overlap) scratch_contents.erase(scratch.Get());
         } else {
-            if (!all_groups_tracked) ++stats.storage_alias_cache_miss_untracked;
-            else if (scratch_contents.has_write_invalidated_match_global(lb.buffer.Get(), sc.offset, copy_bytes, align))
-                ++stats.storage_alias_cache_miss_write;
-            else if (cur_writes_overlap) ++stats.storage_alias_cache_miss_overlap;
-            else ++stats.storage_alias_cache_miss_cold;
+            AliasCopyOutcome oc = AliasCopyOutcome::MissCold;
+            if (!all_groups_tracked) { ++stats.storage_alias_cache_miss_untracked; oc = AliasCopyOutcome::MissUntracked; }
+            else if (scratch_contents.has_write_invalidated_match_global(lb.buffer.Get(), sc.offset, copy_bytes, align)) {
+                ++stats.storage_alias_cache_miss_write; oc = AliasCopyOutcome::MissWrite;
+            } else if (cur_writes_overlap) { ++stats.storage_alias_cache_miss_overlap; oc = AliasCopyOutcome::MissOverlap; }
+            else { ++stats.storage_alias_cache_miss_cold; }
+            scratch_contents.histogram().record(hot_key, copy_bytes, oc);
             scratch = alias_scratch_buffer((sc.size + 3) / 4 * 4);
             if (!kernels) ensure_alias_kernels();
             kernels = true;
@@ -812,8 +808,9 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
         ++stats.storage_alias_twin_writers;
     }
     alias_snaps.clear();
-    if (swaps.empty() && !kernels) return;
+    if (swaps.empty() && !kernels && !spec_pipe) return;
     alias_restore_state(e, swaps);
+    if (spec_pipe) { e.set_compute_pipeline(spec_pipe); e.cur_cpipe = spec_pipe; alias_spec_pipe_cache_for<wgpu::ComputePipeline, wgpu::Buffer>(this).set_spec_pipe_active(true); }
 }
 
 // Copies the read range of use `ui` of `u` into a scratch resource (slot `slot` of this split) and points
@@ -1083,6 +1080,7 @@ uint64_t NativeExecutor::Impl::snapshot_cost(const Encoder& e, const std::vector
 bool NativeExecutor::Impl::flush_binds_impl(Encoder& e) {
     const bool render = static_cast<bool>(e.rpass);
     if (!render && !e.cpass) return true;
+    note_bound_bgl_shader_hashes_for(this, e);
     if (!e.dirty_binds && !e.snap_volatile) return true;
     std::vector<BoundUses>& bound = e.flush_bound;  // per-draw scratch (keeps its capacity)
     bound.clear();

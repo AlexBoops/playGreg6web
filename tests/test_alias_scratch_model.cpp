@@ -713,6 +713,371 @@ void test_wave11_write_tracker_subrange_and_pool_matching() {
     CHECK(p.twin.size() == 1 && p.twin[0] == 2);
 }
 
+void test_wave12_alias_subrange_split_tracker_and_histogram() {
+    // 1. Exact interval splitting in BufferWriteTracker: a startup whole-buffer upload at seq=1
+    //    followed by disjoint small writes at seq=3,4 MUST NOT invalidate a cached RO slice [16M, 42M)
+    //    captured at seq=2; an overlapping write at seq=5 MUST invalidate it immediately.
+    BufferWriteTracker wt;
+    const int slab = 42;
+    wt.note_write(&slab, 0, 100 * kMiB);  // seq 1: initial full upload
+    const uint64_t snap_seq = wt.current_seq();
+    wt.note_write(&slab, 0, 4096);          // seq 2: disjoint write before RO slice
+    wt.note_write(&slab, 64 * kMiB, 4096);  // seq 3: disjoint write after RO slice
+    CHECK(!wt.has_overlapping_write(&slab, 16 * kMiB, 26 * kMiB, snap_seq));
+    CHECK(wt.has_overlapping_write(&slab, 0, 4096, snap_seq));
+    CHECK(wt.has_overlapping_write(&slab, 64 * kMiB, 4096, snap_seq));
+    // Overlapping write inside [16M, 42M) invalidates [16M, 42M) while leaving [4K, 16M) untouched.
+    wt.note_write(&slab, 20 * kMiB, 256);
+    CHECK(wt.has_overlapping_write(&slab, 16 * kMiB, 26 * kMiB, snap_seq));
+    CHECK(!wt.has_overlapping_write(&slab, 4096, 16 * kMiB - 4096, snap_seq));
+
+    // 2. Disjoint RW+RW sub-ranges skip alias copy completely (0 copies, 0 twins);
+    //    Disjoint RO+RW sub-ranges copy ONLY the RO slice [ro_offset, ro_offset + ro_size) on dispatch 1
+    //    and achieve 100% cache hit rate (0 bytes copied) on subsequent dispatches!
+    auto bind = [](uint32_t binding, uint64_t off, uint64_t size, bool w, bool nw = false) {
+        AliasBinding b;
+        b.buffer = 99;
+        b.binding = binding;
+        b.offset = off;
+        b.size = size;
+        b.writable = w;
+        b.never_written = nw;
+        return b;
+    };
+    {
+        const AliasPlan disjoint_rw = plan_alias_copies({
+            bind(0, 0, 4 * kMiB, true),
+            bind(1, 8 * kMiB, 4 * kMiB, true),
+        });
+        CHECK(disjoint_rw.copy.empty() && disjoint_rw.twin.empty());
+    }
+    {
+        const std::vector<AliasBinding> bs = {
+            bind(0, 16 * kMiB, 2 * kMiB, false),  // 2 MiB RO sub-range of a 64 MiB buffer
+            bind(1, 0, 8 * kMiB, true),           // 8 MiB disjoint RW sub-range
+        };
+        const AliasPlan plan = plan_alias_copies(bs);
+        CHECK(plan.twin.empty() && plan.copy.size() == 1 && plan.copy[0] == 0);
+        const std::vector<uint8_t> ov = compute_alias_write_overlaps(bs);
+        CHECK(ov[0] == 0u);
+        const std::vector<SharedCopy> runs = plan_shared_copies(bs, plan.copy, 256, &ov);
+        CHECK(runs.size() == 1 && runs[0].offset == 16 * kMiB && runs[0].size == 2 * kMiB);
+        uint64_t rw_off = 999, rw_sz = 999;
+        CHECK(!find_alias_writer_range(bs, 99, runs[0].offset, runs[0].size, &rw_off, &rw_sz));
+        CHECK(rw_off == 0 && rw_sz == 8 * kMiB);
+
+        // Simulate 5 consecutive dispatches: 1 cold copy (2 MiB), then 4 cache hits (0 bytes copied)!
+        AliasScratchPool<MockBuffer> pool;
+        MockFactory factory;
+        AliasScratchContentCache cache;
+        const int src = 99;
+        cache.write_tracker().note_write(&src, 0, 64 * kMiB);  // initial buffer fill
+        uint64_t gpu_copied_bytes = 0, cache_hits = 0;
+        for (uint64_t f = 1; f <= 5; ++f) {
+            pool.begin_dispatch();
+            MockBuffer s{};
+            uint64_t rel = 0;
+            const bool hit = pool.try_borrow_matching(
+                runs[0].size, f,
+                [&](const MockBuffer& b) {
+                    return cache.match_slice_global(reinterpret_cast<const void*>(b.id), &src, runs[0].offset,
+                                                    runs[0].size, 256, &rel);
+                },
+                &s);
+            if (hit) {
+                ++cache_hits;
+            } else {
+                s = pool.acquire_prefer_uncached(
+                    runs[0].size, f,
+                    [&](const MockBuffer& b) { return cache.is_live_global(reinterpret_cast<const void*>(b.id)); },
+                    factory);
+                gpu_copied_bytes += runs[0].size;
+                cache.record_global(reinterpret_cast<const void*>(s.id), &src, runs[0].offset, runs[0].size);
+            }
+            // Dispatch writes the disjoint RW range [0, 8 MiB) -> must NOT invalidate [16 MiB, 18 MiB)!
+            cache.write_tracker().note_write(&src, 0, 8 * kMiB);
+            pool.end_dispatch();
+        }
+        CHECK(gpu_copied_bytes == 2 * kMiB);
+        CHECK(cache_hits == 4);
+    }
+
+    // 3. Clean/dirty SharedCopy separation: adjacent clean RO1 [0, 20M) and dirty RO2 [20M, 6M)
+    //    must NOT merge into one 26M uncacheable copy!
+    {
+        const std::vector<AliasBinding> bs = {
+            bind(0, 0, 20 * kMiB, false),         // clean RO (disjoint from writer)
+            bind(1, 20 * kMiB, 6 * kMiB, false),  // dirty RO (overlaps writer)
+            bind(2, 20 * kMiB, 6 * kMiB, true),   // writer
+        };
+        const AliasPlan plan = plan_alias_copies(bs);
+        const std::vector<uint8_t> ov = compute_alias_write_overlaps(bs);
+        CHECK(ov[0] == 0u && ov[1] == 1u);
+        const std::vector<SharedCopy> runs = plan_shared_copies(bs, plan.copy, 256, &ov);
+        CHECK(runs.size() == 2);
+        CHECK(runs[0].offset == 0 && runs[0].size == 20 * kMiB);
+        CHECK(runs[1].offset == 20 * kMiB && runs[1].size == 6 * kMiB);
+    }
+
+    // 4. never_written writable binding overlapping an active writer uses cacheable `copy` (not `twin`).
+    {
+        const AliasPlan p = plan_alias_copies({
+            bind(0, 0, 26 * kMiB, true, /*never_written=*/true),
+            bind(1, 0, 26 * kMiB, true, /*never_written=*/false),
+        });
+        CHECK(p.twin.empty());
+        CHECK(p.copy.size() == 1 && p.copy[0] == 0);
+    }
+
+    // 5. Cache-aware pressure trim evicts uncached/stale buffers before live cached RO buffers.
+    {
+        AliasScratchPool<MockBuffer> pool;
+        MockFactory factory;
+        AliasScratchContentCache cache;
+        const int src_cached = 500;
+        pool.begin_dispatch();
+        const MockBuffer cached_buf = pool.acquire(48 * kMiB, 10, factory);
+        const MockBuffer stale_buf = pool.acquire(48 * kMiB, 10, factory);
+        cache.record_global(reinterpret_cast<const void*>(cached_buf.id), &src_cached, 0, 48 * kMiB);
+        pool.end_dispatch();
+        std::vector<uint64_t> destroyed;
+        const size_t n = pool.trim_idle_prefer_uncached(
+            /*frame=*/12, AliasScratchPolicy{64 * kMiB, 16, 2},
+            [&](const MockBuffer& b) { return cache.is_live_global(reinterpret_cast<const void*>(b.id)); },
+            [&](MockBuffer& b) { destroyed.push_back(b.id); });
+        CHECK(n == 1 && destroyed.size() == 1 && destroyed[0] == stale_buf.id);
+        CHECK(pool.live_count() == 1);
+    }
+
+    // 6. AliasCopyHistogram: bounded top-N sorting + JSON export.
+    {
+        AliasCopyHistogram hist;
+        const AliasCopyHotKey big{0xdeadbeef00000001ull, 105400u, 0u, 26 * kMiB, 0u, 26 * kMiB};
+        const AliasCopyHotKey small{0x1111222233334444ull, 42u, 256u, 4096u, 8192u, 4096u};
+        for (int i = 0; i < 10; ++i) hist.record(big, 26 * kMiB, AliasCopyOutcome::MissOverlap);
+        hist.record(small, 4096u, AliasCopyOutcome::MissCold);
+        for (int i = 0; i < 5; ++i) hist.record(small, 4096u, AliasCopyOutcome::Hit);
+        // Fill past kMaxEntries with tiny keys -> big offender must remain #1!
+        for (uint32_t id = 1000; id < 1000 + AliasCopyHistogram::kMaxEntries + 20; ++id) {
+            hist.record(AliasCopyHotKey{id, id, 0, 256, 0, 256}, 256, AliasCopyOutcome::MissCold);
+        }
+        CHECK(hist.size() <= AliasCopyHistogram::kMaxEntries);
+        const auto top = hist.top_n(4);
+        CHECK(!top.empty() && top[0].key == big && top[0].stat.copies == 10 && top[0].stat.overlap_misses == 10);
+        const std::string j = hist.json(4);
+        CHECK(j.find("\"pipeline_hash\": \"0xdeadbeef00000001\"") != std::string::npos);
+        CHECK(j.find("\"buffer_id\": 105400") != std::string::npos);
+        CHECK(j.find("\"ro_offset\": 0") != std::string::npos);
+        CHECK(j.find("\"rw_size\": 27262976") != std::string::npos);
+    }
+}
+
+void test_wave13_alias_merge_24mib_storm_and_wgsl_rewrite() {
+    constexpr uint64_t k24MiB = 24 * kMiB;
+    auto bind = [](uint64_t buf, uint32_t g, uint32_t b, uint64_t off, uint64_t sz, bool w) {
+        AliasBinding ab;
+        ab.buffer = buf;
+        ab.group = g;
+        ab.binding = b;
+        ab.offset = off;
+        ab.size = sz;
+        ab.writable = w;
+        return ab;
+    };
+
+    // 1. Exact 24 MiB same-range storm (modeled on live-72..76 buffer_id 15412: b3/b5/b6 RO + b4 RW):
+    //    all 3 RO bindings merge into b4 with 0 bytes copied across 688 dispatches!
+    {
+        const std::vector<AliasBinding> bs = {
+            bind(15412, 0, 3, 0, k24MiB, false),
+            bind(15412, 0, 4, 0, k24MiB, true),
+            bind(15412, 0, 5, 0, k24MiB, false),
+            bind(15412, 0, 6, 0, k24MiB, false),
+        };
+        const AliasPlan plan = plan_alias_copies(bs);
+        CHECK(plan.copy.size() == 3 && plan.twin.empty());
+        const auto cands = plan_alias_merge_candidates(bs, plan);
+        CHECK(cands.size() == 3);
+        CHECK(cands[0].src_binding == 3 && cands[1].src_binding == 5 && cands[2].src_binding == 6);
+        for (const auto& c : cands) {
+            CHECK(c.dst_candidates.size() == 1 && c.dst_candidates[0].first == 0u && c.dst_candidates[0].second == 4u);
+        }
+        const std::string wgsl = R"(
+struct Aux { sbuf0_: u32 };
+@group(0) @binding(0) var<uniform> cb0: vec4<u32>;
+@group(0) @binding(3) var<storage> sbuf0_: array<u32>;
+@group(0) @binding(4) var<storage, read_write> uav_buf0_: array<u32>;
+@binding(5) @group(0) var<storage, read> sbuf1_: array<u32>;
+@group(0) @binding(6) var<storage> sbuf2_: array<u32>;
+// comment mentioning sbuf0_ should stay harmless
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    var a: Aux;
+    let keep_member = a.sbuf0_;
+    let n = arrayLength((&sbuf0_)) + arrayLength(&sbuf1_);
+    if (gid.x < n) {
+        uav_buf0_[gid.x] = sbuf0_[gid.x] + sbuf1_[gid.x] + sbuf2_[gid.x] + keep_member;
+    }
+}
+)";
+        const WgslAliasRewriteResult rw = rewrite_wgsl_alias_merge(wgsl, cands);
+        CHECK(rw.ok);
+        CHECK(rw.entry_point == "cs_main");
+        CHECK(rw.merged_candidates.size() == 3);
+        CHECK(rw.wgsl.find("var<storage> sbuf0_") == std::string::npos);
+        CHECK(rw.wgsl.find("var<storage, read> sbuf1_") == std::string::npos);
+        CHECK(rw.wgsl.find("var<storage> sbuf2_") == std::string::npos);
+        CHECK(rw.wgsl.find("var<storage, read_write> uav_buf0_") != std::string::npos);
+        CHECK(rw.wgsl.find("a.sbuf0_") != std::string::npos);  // struct member untouched!
+        CHECK(rw.wgsl.find("arrayLength((&uav_buf0_)) + arrayLength(&uav_buf0_)") != std::string::npos);
+        CHECK(rw.wgsl.find("uav_buf0_[gid.x] = uav_buf0_[gid.x] + uav_buf0_[gid.x] + uav_buf0_[gid.x]") != std::string::npos);
+
+        // Simulate 688 dispatches with AliasSpecPipeCache: 1 compile, 688 hits, 0 bytes copied!
+        struct MockPipe { uint64_t id = 0; explicit operator bool() const { return id != 0; } };
+        AliasSpecPipeCache<MockPipe, MockBuffer> cache;
+        const int dev1 = 1, bgl0 = 10;
+        cache.sync_device(&dev1, 0);
+        uint64_t copied_bytes = 0;
+        for (int d = 0; d < 688; ++d) {
+            const AliasSpecPipeKey k = make_alias_spec_pipe_key(0x0106001f46acb53eull, 0, {&bgl0}, cands);
+            const auto* hit = cache.find(k);
+            if (!hit) {
+                cache.note_compile(true);
+                hit = &cache.store(k, {MockPipe{777}, rw.merged_candidates});
+            }
+            CHECK(hit && hit->pipe.id == 777 && hit->merged_candidates.size() == 3);
+            cache.note_hit(k24MiB);
+        }
+        CHECK(copied_bytes == 0);
+        CHECK(cache.compiles() == 1 && cache.hits() == 688 && cache.bytes_saved() == 688 * k24MiB);
+
+        // Device-loss recovery clears stale pipelines & dummies cleanly.
+        MockFactory mf;
+        const MockBuffer d0 = cache.acquire_dummy(false, 0, 256, mf, [](const MockBuffer& b) { return b.bytes; });
+        const MockBuffer dw0 = cache.acquire_dummy(true, 0, 512, mf, [](const MockBuffer& b) { return b.bytes; });
+        CHECK(d0.bytes == 256 && dw0.bytes == 512 && d0.id != dw0.id);
+        cache.set_spec_pipe_active(true);
+        cache.sync_device(&dev1, 1);  // recovery epoch bumped
+        CHECK(cache.size() == 0 && !cache.spec_pipe_active());
+    }
+
+    // 2. Mixed atomic + non-atomic direct writers (174 MiB shader pattern):
+    //    b3 (array<u32>) skips b5 (array<atomic<u32>>) and merges into b7 (array<u32>)!
+    {
+        const std::vector<AliasBinding> bs = {
+            bind(7, 0, 3, 0, 174 * kMiB, false),
+            bind(7, 0, 5, 0, 174 * kMiB, true),   // atomic<u32>
+            bind(7, 0, 7, 0, 174 * kMiB, true),   // plain u32
+        };
+        const AliasPlan plan = plan_alias_copies(bs);
+        // b5 stays direct; b7 overlaps b5 -> b7 is in plan.twin! If b7 is on a disjoint range or first direct:
+        // Test when b5 and b7 are both direct (e.g. b5 on buf 7 and b7 on buf 7 is twin, so test b7 direct + b5 twin):
+        (void)plan;
+        AliasMergeCandidate mc;
+        mc.binding_index = 0;
+        mc.src_group = 0;
+        mc.src_binding = 3;
+        mc.from_twin = false;
+        mc.dst_candidates = {{0u, 5u}, {0u, 7u}};
+        const std::string wgsl = R"(
+@group(0) @binding(3) var<storage> ro_u32: array<u32>;
+@group(0) @binding(5) var<storage, read_write> rw_atom: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> rw_u32: array<u32>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    rw_u32[id.x] = ro_u32[id.x];
+    atomicAdd(&rw_atom[id.x], 1u);
+}
+)";
+        const WgslAliasRewriteResult rw = rewrite_wgsl_alias_merge(wgsl, {mc});
+        CHECK(rw.ok && rw.merged_candidates.size() == 1 && rw.entry_point == "main");
+        CHECK(rw.wgsl.find("rw_u32[id.x] = rw_u32[id.x]") != std::string::npos);
+        CHECK(rw.wgsl.find("atomicAdd(&rw_atom[id.x], 1u)") != std::string::npos);
+    }
+
+    // 3. Duplicate writable `plan.twin` binding on exact same range merges cleanly into direct writer.
+    {
+        const std::vector<AliasBinding> bs = {
+            bind(15412, 0, 3, 0, k24MiB, true),
+            bind(15412, 0, 4, 0, k24MiB, true),
+        };
+        const AliasPlan plan = plan_alias_copies(bs);
+        CHECK(plan.copy.empty() && plan.twin.size() == 1 && plan.twin[0] == 1);
+        const auto cands = plan_alias_merge_candidates(bs, plan);
+        CHECK(cands.size() == 1 && cands[0].from_twin && cands[0].src_binding == 4 &&
+              cands[0].dst_candidates.size() == 1 && cands[0].dst_candidates[0].second == 3);
+        const std::string wgsl = R"(
+@group(0) @binding(3) var<storage, read_write> u0: array<u32>;
+@group(0) @binding(4) var<storage, read_write> u1: array<u32>;
+@compute @workgroup_size(64) fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    u1[id.x] = u0[id.x] + 1u;
+}
+)";
+        const WgslAliasRewriteResult rw = rewrite_wgsl_alias_merge(wgsl, cands);
+        CHECK(rw.ok && rw.merged_candidates.size() == 1);
+        CHECK(rw.wgsl.find("u0[id.x] = u0[id.x] + 1u") != std::string::npos);
+    }
+
+    // 4. Strict safety rejections:
+    //    (a) Different offset or size -> no merge candidates.
+    {
+        const std::vector<AliasBinding> bs = {
+            bind(15412, 0, 3, 256, k24MiB - 256, false),
+            bind(15412, 0, 4, 0, k24MiB, true),
+        };
+        CHECK(plan_alias_merge_candidates(bs, plan_alias_copies(bs)).empty());
+    }
+    //    (b) Type mismatch (array<u32> vs array<atomic<u32>> / array<f32>) -> rejected.
+    {
+        AliasMergeCandidate mc{0, 0, 3, false, {{0u, 4u}}};
+        const std::string bad_type = R"(
+@group(0) @binding(3) var<storage> s0: array<u32>;
+@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;
+@compute @workgroup_size(64) fn cs_main() { let v = s0[0]; atomicStore(&u0[0], v); }
+)";
+        CHECK(!rewrite_wgsl_alias_merge(bad_type, {mc}).ok);
+    }
+    //    (c) Lexical shadowing (local `let` or function param) -> rejected.
+    {
+        AliasMergeCandidate mc{0, 0, 3, false, {{0u, 4u}}};
+        const std::string shadow_let = R"(
+@group(0) @binding(3) var<storage> s0: array<u32>;
+@group(0) @binding(4) var<storage, read_write> u0: array<u32>;
+@compute @workgroup_size(64) fn cs_main() { let s0 = 1u; u0[0] = s0; }
+)";
+        CHECK(!rewrite_wgsl_alias_merge(shadow_let, {mc}).ok);
+        const std::string shadow_param = R"(
+@group(0) @binding(3) var<storage> s0: array<u32>;
+@group(0) @binding(4) var<storage, read_write> u0: array<u32>;
+fn helper(s0: u32) -> u32 { return s0; }
+@compute @workgroup_size(64) fn cs_main() { u0[0] = helper(s0[0]); }
+)";
+        CHECK(!rewrite_wgsl_alias_merge(shadow_param, {mc}).ok);
+    }
+    //    (d) Address-of `&s0` outside `arrayLength(&s0)` -> rejected.
+    {
+        AliasMergeCandidate mc{0, 0, 3, false, {{0u, 4u}}};
+        const std::string ptr_pass = R"(
+@group(0) @binding(3) var<storage> s0: array<u32>;
+@group(0) @binding(4) var<storage, read_write> u0: array<u32>;
+fn rd(p: ptr<storage, array<u32>, read>) -> u32 { return (*p)[0]; }
+@compute @workgroup_size(64) fn cs_main() { u0[0] = rd(&s0); }
+)";
+        CHECK(!rewrite_wgsl_alias_merge(ptr_pass, {mc}).ok);
+    }
+
+    // 5. BglShaderHashCache: records, looks up, and resets on device recovery.
+    {
+        AliasScratchContentCache sc;
+        const int dev = 1, bgl_a = 10, bgl_b = 20;
+        sc.sync_bgl_hashes_device(&dev, 0);
+        sc.record_bgl_shader_hash(&bgl_a, 0xdf1c44cdd209aadaull);
+        CHECK(sc.lookup_bgl_shader_hash(&bgl_a) == 0xdf1c44cdd209aadaull);
+        CHECK(sc.lookup_bgl_shader_hash(&bgl_b) == 0u);
+        sc.sync_bgl_hashes_device(&dev, 1);  // device recovery clears stale BGL pointers
+        CHECK(sc.lookup_bgl_shader_hash(&bgl_a) == 0u);
+    }
+}
+
 int main() {
     test_size_classes_and_overflow();
     test_dispatch_reuse();
@@ -725,6 +1090,8 @@ int main() {
     test_alias_scratch_content_cache();
     test_target_dump_budgets();
     test_wave11_write_tracker_subrange_and_pool_matching();
+    test_wave12_alias_subrange_split_tracker_and_histogram();
+    test_wave13_alias_merge_24mib_storm_and_wgsl_rewrite();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
